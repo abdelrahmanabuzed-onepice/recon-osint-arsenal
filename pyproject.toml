@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recon-osint-arsenal"
+version = "1.0.0"
+description = "Network reconnaissance, OSINT intelligence gathering, and security header auditing toolkit."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "Abdelrahman Abouzed", email = "abdelrahman.abouzed@gmail.com" }
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.scripts]
+recon-cli = "recon_osint.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
