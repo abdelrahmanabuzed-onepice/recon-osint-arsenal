@@ -1,5 +1,7 @@
 # Recon OSINT Arsenal
 
+> **Authorization Notice:** Only run active port scans, subdomain enumeration, or zone transfer checks against domains and infrastructure you own or have explicit **written authorization** to test.
+
 A modular Python reconnaissance and open-source intelligence gathering suite engineered for network mapping, security header analysis, DNS enumeration, and threat surface auditing.
 
 ## Architecture
