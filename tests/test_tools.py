@@ -83,3 +83,304 @@ def test_ip_reputation_aggregator():
     res = execute_ip_reputation_aggregator(ip_address="127.0.0.1", check_dnsbl=False)
     assert res["status"] == "success"
     assert res["threat_level"] == "CLEAN"
+
+
+def test_port_scanner_dns_failure_does_not_fallback_to_localhost(monkeypatch):
+    """Verify unresolved hostnames report error instead of scanning 127.0.0.1."""
+    import socket
+    monkeypatch.setattr(socket, "gethostbyname", lambda _h: (_ for _ in ()).throw(socket.gaierror("NXDOMAIN")))
+    res = execute_port_vulnerability_scanner(target_host="nonexistent.invalid", ports=[80])
+    assert res["status"] == "error"
+    assert res["target_ip"] is None
+    assert res["open_ports_count"] == 0
+
+
+def test_web_tech_fingerprinter_offline_no_simulated_stack(monkeypatch):
+    """Verify fetch errors return error state without fabricated Nginx/Next.js banners."""
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")))
+    res = execute_web_tech_stack_fingerprinter(url="https://unreachable.invalid")
+    assert res["status"] == "error"
+    assert res["technologies_found_count"] == 0
+    assert res["server_banner"] is None
+
+
+def test_whois_asn_lookup_offline_does_not_fabricate_google(monkeypatch):
+    """Verify offline RDAP returns unavailable placeholder rather than Google LLC for arbitrary targets."""
+    from recon_osint.tools import whois_asn_lookup as wal
+    monkeypatch.setattr(wal, "query_rdap_endpoint", lambda *_a, **_kw: None)
+    res = execute_whois_asn_lookup(query="192.0.2.99")
+    assert res["query"] == "[REDACTED-IP]"
+    assert res["rdap_source"] is False
+    assert "Google" not in res["organization"]
+
+
+def test_tls_auditor_verified_default_offline_no_fabrication_and_weak_proto(monkeypatch):
+    import socket
+    import ssl
+    from recon_osint.tools import tls_cert_transparency_auditor as tls_mod
+
+    observed_contexts = []
+    real_create = ssl.create_default_context
+
+    def _spy_ctx():
+        ctx = real_create()
+        observed_contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(ssl, "create_default_context", _spy_ctx)
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("connect 203.0.113.88 refused")),
+    )
+
+    offline_res = execute_tls_cert_transparency_auditor(hostname="203.0.113.88")
+    assert observed_contexts[-1].verify_mode == ssl.CERT_REQUIRED
+    assert observed_contexts[-1].check_hostname is True
+    assert offline_res["target_host"] == "[REDACTED-IP]"
+    assert offline_res["live_tls_captured"] is False
+    assert offline_res["tls_verified"] is False
+    assert offline_res["san_count"] == 0
+    assert offline_res["issuer"] == {}
+    assert "DigiCert" not in str(offline_res["issuer"])
+    assert "203.0.113.88" not in (offline_res["error"] or "")
+
+    class _FakeSSLSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def getpeercert(self):
+            return {
+                "subject": ((("commonName", "app.example.test"),),),
+                "issuer": ((("organizationName", "Test Authority"),),),
+                "subjectAltName": (("DNS", "*.example.test"), ("DNS", "example.test")),
+                "notBefore": "Jan  1 00:00:00 2020 GMT",
+                "notAfter": "Jan  1 00:00:00 2021 GMT",
+            }
+
+        def cipher(self):
+            return ("TLS_RSA_WITH_AES_128_CBC_SHA", "TLSv1.1", 128)
+
+        def version(self):
+            return "TLSv1.1"
+
+    class _FakeCtx:
+        verify_mode = ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def wrap_socket(self, _sock, server_hostname=None):
+            return _FakeSSLSock()
+
+    class _FakeSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(ssl, "create_default_context", lambda: _FakeCtx())
+    monkeypatch.setattr(socket, "create_connection", lambda *_a, **_kw: _FakeSock())
+
+    live_res = execute_tls_cert_transparency_auditor(hostname="app.example.test")
+    assert live_res["live_tls_captured"] is True
+    assert live_res["tls_verified"] is True
+    assert live_res["wildcard_san_count"] == 1
+    assert live_res["is_expired"] is True
+    assert any("Deprecated TLS" in w for w in live_res["warnings"])
+    assert any("expired" in w.lower() for w in live_res["warnings"])
+
+
+def test_http_header_auditor_directive_quality_and_offline_redaction(monkeypatch):
+    import urllib.request
+
+    weak_headers = {
+        "Strict-Transport-Security": "max-age=60",
+        "Content-Security-Policy": "default-src * 'unsafe-inline' 'unsafe-eval'",
+        "X-Content-Type-Options": "nosniff",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Credentials": "true",
+    }
+    weak_res = execute_http_security_header_auditor(custom_headers=weak_headers)
+    assert len(weak_res["weaknesses"]) == 3
+    # Base score = 25 (HSTS) + 25 (CSP) + 15 (XCTO) = 65; penalties = 10 + 10 + 15 = 35 -> 30
+    assert weak_res["score"] == 30
+    assert weak_res["grade"] == "D"
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("dial 198.51.100.44 failed")),
+    )
+    offline = execute_http_security_header_auditor(url="https://198.51.100.44/admin")
+    assert offline["status"] == "error"
+    assert offline["live_headers_captured"] is False
+    assert offline["target"] == "https://[REDACTED-IP]/admin"
+    assert "[REDACTED-IP]" in (offline["error"] or "")
+    assert "198.51.100.44" not in (offline["error"] or "")
+
+
+def test_privacy_ipv6_ssrf_guard_and_reputation_private_ranges(monkeypatch):
+    from recon_osint.tools._privacy import is_local_ip, redact_ip_address, redact_ips_in_text
+
+    assert is_local_ip("::ffff:192.168.1.50") is True
+    assert is_local_ip("172.16.4.12") is True
+    assert is_local_ip("169.254.169.254") is True
+    assert is_local_ip("2001:4860:4860::8888") is False
+    assert redact_ip_address("2001:4860:4860::8888") == "[REDACTED-IP]"
+    assert redact_ip_address("::ffff:203.0.113.9") == "[REDACTED-IP]"
+    assert redact_ip_address("fe80::1") == "fe80::1"
+
+    raw = (
+        r"10:12:45 peer=2001:4860:4860::8888 mapped=::ffff:203.0.113.9 "
+        r"local=::1 lan=fe80::1 ula=fd12:3456:789a::1 "
+        r"https://admin:Pass99@example.com/api https://ghp_secretToken123456@github.com/x "
+        r"--api-key=secretCli12 Bearer bear99 C:\Users\abdelrahman\Desktop\a.txt C:\Users\Public\ok.txt"
+    )
+    once = redact_ips_in_text(raw)
+    twice = redact_ips_in_text(once)
+    assert once == twice
+    assert "10:12:45" in once
+    assert "2001:4860:4860::8888" not in once
+    assert "::ffff:203.0.113.9" not in once
+    assert "[REDACTED-IP]" in once
+    assert "::1" in once
+    assert "fe80::1" in once
+    assert "fd12:3456:789a::1" in once
+    assert "Pass99" not in once
+    assert "ghp_secretToken123456" not in once
+    assert "secretCli12" not in once
+    assert "bear99" not in once
+    assert r"C:\Users\[REDACTED-USER]\Desktop\a.txt" in once
+    assert r"C:\Users\Public\ok.txt" in once
+    assert "abdelrahman" not in once
+
+    # RFC1918 172.16/12 & IMDS 169.254/16 must skip live DNSBL queries
+    rep_172 = execute_ip_reputation_aggregator(ip_address="172.16.10.5", check_dnsbl=True)
+    assert rep_172["is_private_or_loopback"] is True
+    assert rep_172["dnsbl_results"][0].get("note") == "Clean / Private Range"
+
+    rep_imds = execute_ip_reputation_aggregator(ip_address="169.254.169.254", check_dnsbl=True)
+    assert rep_imds["is_private_or_loopback"] is True
+    assert rep_imds["ip"] == "169.254.169.254"
+
+    # SSRF guard blocks metadata, loopback, and non-HTTP schemes without calling urlopen
+    called = []
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8080/health",
+        "http://[::1]:8000/",
+    ):
+        res = execute_http_security_header_auditor(url=bad_url)
+        assert res["status"] == "blocked"
+        assert res["live_headers_captured"] is False
+    assert called == []
+
+
+def test_cve_version_precision_no_false_positives_and_tls_interception(monkeypatch):
+    from recon_osint.tools._privacy import redact_ips_in_text
+
+    # Patched Apache 2.4.62 must match ZERO 2.4.49/2.4.50 CVEs
+    patched = execute_cve_service_correlator(banner="Apache/2.4.62 (Ubuntu) on 198.51.100.77")
+    assert patched["matched_service"] == "Apache"
+    assert patched["extracted_version"] == "2.4.62"
+    assert patched["vulnerabilities_matched_count"] == 0
+    assert "198.51.100.77" not in patched["input_banner"]
+    assert "[REDACTED-IP]" in patched["input_banner"]
+
+    # Unversioned Apache banner must NEVER emit version-blind CVE false positives
+    unversioned = execute_cve_service_correlator(banner="Apache")
+    assert unversioned["matched_service"] == "Apache"
+    assert unversioned["version_verified"] is False
+    assert unversioned["vulnerabilities_matched_count"] == 0
+    assert "false positives" in (unversioned["note"] or "").lower()
+
+    # Exact vulnerable Apache version 2.4.49 matches ONLY CVE-2021-41773
+    vuln = execute_cve_service_correlator(service_name="Apache", version="2.4.49")
+    assert [v["cve"] for v in vuln["vulnerabilities"]] == ["CVE-2021-41773"]
+
+    # Patched OpenSSH 9.9p1 matches ZERO historical CVEs
+    ssh_ok = execute_cve_service_correlator(banner="SSH-2.0-OpenSSH_9.9p1")
+    assert ssh_ok["vulnerabilities_matched_count"] == 0
+
+    # TLS auditor blocks CRLF and metadata targets before socket creation
+    with pytest.raises(ValueError, match="control characters"):
+        execute_tls_cert_transparency_auditor(hostname="example.com\r\n")
+    with pytest.raises(ValueError, match="cloud metadata"):
+        execute_tls_cert_transparency_auditor(hostname="metadata.google.internal")
+
+    fwd_scrub = redact_ips_in_text("C:/Users/abdelrahman/loot.txt C:/Users/All Users/cfg.ini x-api-key=secret99")
+    assert "C:/Users/[REDACTED-USER]/loot.txt" in fwd_scrub
+    assert "C:/Users/All Users/cfg.ini" in fwd_scrub
+    assert "secret99" not in fwd_scrub
+    assert redact_ips_in_text(fwd_scrub) == fwd_scrub
+
+
+def test_privacy_proxy_auth_quoted_kv_and_prose_preservation():
+    from recon_osint.tools._privacy import redact_ips_in_text
+
+    raw = (
+        "Proxy-Authorization: Basic dXNlcjpwYXNz "
+        "X-Api-Key: api_99 "
+        "password=\"qSecret!\" client_secret='sec_12' "
+        "github_pat_1234567890ab Basic docs stay untouched"
+    )
+    once = redact_ips_in_text(raw)
+    assert redact_ips_in_text(once) == once
+    assert "dXNlcjpwYXNz" not in once
+    assert "api_99" not in once
+    assert "qSecret!" not in once
+    assert "sec_12" not in once
+    assert "github_pat_1234567890ab" not in once
+    assert "Basic docs stay untouched" in once
+
+
+def test_whois_rdap_validation_and_http_header_trailing_dot_redirect_ssrf(monkeypatch):
+    import urllib.request
+    from recon_osint.tools.whois_asn_lookup import execute_whois_asn_lookup
+
+    for bad in ("127.0.0.1", "10.0.0.1", "8.8.8.8/../domain/x", "localhost", "evil.local"):
+        blocked = execute_whois_asn_lookup(query=bad)
+        assert blocked["status"] == "blocked"
+        assert blocked["rdap_source"] is False
+
+    # Valid domain query retains hostname and uses domain RDAP path cleanly (offline mocked)
+    seen_urls = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=5.0: seen_urls.append(req.full_url) or (_ for _ in ()).throw(OSError("offline")))
+    dom_res = execute_whois_asn_lookup(query="example.com.")
+    assert dom_res["status"] == "success"
+    assert dom_res["query"] == "example.com"
+    assert seen_urls == ["https://rdap.org/domain/example.com"]
+
+    # Trailing-dot metadata, metadata.goog, and CRLF must be blocked before network I/O
+    for ssrf_url in (
+        "http://metadata.google.internal./computeMetadata/v1/",
+        "http://metadata.goog/computeMetadata/v1/",
+        "https://example.com/ok%0d%0aSet-Cookie:a=1",
+    ):
+        hdr_res = execute_http_security_header_auditor(url=ssrf_url)
+        assert hdr_res["status"] == "blocked"
+        assert hdr_res["live_headers_captured"] is False
+
+    # Redirect toward internal/metadata endpoints must be blocked by _SafeRedirectHandler
+    import urllib.error
+    from recon_osint.tools.http_security_header_auditor import _SafeRedirectHandler
+
+    monkeypatch.undo()
+    handler = _SafeRedirectHandler(allow_internal=False)
+    dummy_req = urllib.request.Request("https://example.com/start")
+    with pytest.raises(urllib.error.URLError, match="SSRF guard"):
+        handler.redirect_request(dummy_req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(urllib.error.URLError, match="SSRF guard"):
+        handler.redirect_request(dummy_req, None, 302, "Found", {}, "http://metadata.goog/computeMetadata/v1/")
+
+
+
+

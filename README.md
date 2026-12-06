@@ -1,5 +1,9 @@
 # Recon OSINT Arsenal
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-recon--osint--arsenal-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#recon-osint-arsenal)
+
 > **Authorization Notice:** Only run active port scans, subdomain enumeration, or zone transfer checks against domains and infrastructure you own or have explicit **written authorization** to test.
 
 A modular Python reconnaissance and open-source intelligence gathering suite engineered for network mapping, security header analysis, DNS enumeration, and threat surface auditing.
@@ -87,7 +91,8 @@ Execute the unit test suite using pytest:
 pytest tests/
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed  
-GitHub: [abdelrahmanabuzed-onepice](https://github.com/abdelrahmanabuzed-onepice)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#recon-osint-arsenal`)](https://abdelrahmanabuzed-onepice.github.io/#recon-osint-arsenal) • [BugHunter AI](https://github.com/abdelrahmanabuzed-onepice/bughunter-ai) • [NetSentinel Command](https://github.com/abdelrahmanabuzed-onepice/netsentinel-command).
+
+**بالعربية:** مجموعة أدوات استطلاع المصادر المفتوحة وفحص شهادات TLS وترويسات الأمان وسجلات DNS مع حارس منع SSRF وحجب العناوين العامة (`[REDACTED-IP]`).

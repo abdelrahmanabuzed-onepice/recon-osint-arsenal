@@ -26,10 +26,13 @@ def fingerprint_components(headers: Dict[str, str], html_content: str) -> List[D
 
     for rule in FINGERPRINT_RULES:
         matched = False
-        # Check header rules
+        # Check header rules (header must be present before regex evaluation)
         if "headers" in rule:
             for hk, pattern in rule["headers"].items():
-                val = norm_headers.get(hk.lower(), "")
+                hk_lower = hk.lower()
+                if hk_lower not in norm_headers:
+                    continue
+                val = norm_headers[hk_lower]
                 if re.search(pattern, val, re.IGNORECASE):
                     matched = True
                     break
@@ -56,6 +59,7 @@ def execute_web_tech_stack_fingerprinter(
     """Fingerprint web technology stack components from live endpoint or supplied payload."""
     resp_headers = headers or {}
     resp_body = raw_html or ""
+    fetch_error: Optional[str] = None
 
     if url and not raw_html and not headers:
         target_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
@@ -68,20 +72,21 @@ def execute_web_tech_stack_fingerprinter(
                 resp_headers = dict(response.info().items())
                 raw_bytes = response.read(65536)
                 resp_body = raw_bytes.decode("utf-8", errors="replace")
-        except Exception:
-            # Fallback offline simulation
-            resp_headers = {"Server": "nginx/1.24.0", "X-Powered-By": "Next.js"}
-            resp_body = '<div id="__next" data-reactroot=""><h1>Application</h1></div>'
+        except Exception as exc:
+            fetch_error = str(exc)
 
     detected_technologies = fingerprint_components(resp_headers, resp_body)
 
-    return {
-        "status": "success",
+    result: Dict[str, Any] = {
+        "status": "error" if fetch_error else "success",
         "url": url,
         "technologies_found_count": len(detected_technologies),
         "technologies": detected_technologies,
         "server_banner": resp_headers.get("Server") or resp_headers.get("server"),
     }
+    if fetch_error:
+        result["error"] = fetch_error
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:

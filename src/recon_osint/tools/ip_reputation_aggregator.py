@@ -3,22 +3,12 @@
 import argparse
 import socket
 import sys
+import threading
 from typing import Any, Dict, List, Optional
 
+from recon_osint.tools._privacy import is_local_ip, redact_ip_address, redact_ips_in_text
 
-def redact_ip_address(ip_str: str) -> str:
-    """Mask public IP addresses to protect user network privacy."""
-    if not ip_str or ip_str in ("127.0.0.1", "::1", "localhost"):
-        return ip_str
-    parts = ip_str.split(".")
-    if len(parts) == 4:
-        try:
-            p0, p1 = int(parts[0]), int(parts[1])
-            if p0 == 10 or (p0 == 172 and 16 <= p1 <= 31) or (p0 == 192 and p1 == 168):
-                return ip_str
-        except ValueError:
-            pass
-    return "[REDACTED-IP]"
+_DNSBL_TIMEOUT_LOCK = threading.Lock()
 
 
 DNSBL_ZONES = [
@@ -40,23 +30,24 @@ def reverse_ip_for_dnsbl(ip_str: str) -> Optional[str]:
 def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 2.0) -> Dict[str, Any]:
     """Query a specific DNSBL zone for an IP listing."""
     query_fqdn = f"{reversed_ip}.{zone}"
-    old_timeout = socket.getdefaulttimeout()
-    try:
-        socket.setdefaulttimeout(timeout)
-        resolved_ip = socket.gethostbyname(query_fqdn)
-        # Listing confirmed if resolved to 127.0.0.x
-        is_listed = resolved_ip.startswith("127.0.0.")
-        return {
-            "zone": zone,
-            "listed": is_listed,
-            "return_code": resolved_ip,
-        }
-    except socket.gaierror:
-        return {"zone": zone, "listed": False, "return_code": None}
-    except Exception as exc:
-        return {"zone": zone, "listed": False, "error": str(exc)}
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+    with _DNSBL_TIMEOUT_LOCK:
+        old_timeout = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(timeout)
+            resolved_ip = socket.gethostbyname(query_fqdn)
+            # Listing confirmed if resolved to 127.0.0.x
+            is_listed = resolved_ip.startswith("127.0.0.")
+            return {
+                "zone": zone,
+                "listed": is_listed,
+                "return_code": resolved_ip,
+            }
+        except socket.gaierror:
+            return {"zone": zone, "listed": False, "return_code": None}
+        except Exception as exc:
+            return {"zone": zone, "listed": False, "error": redact_ips_in_text(str(exc))}
+        finally:
+            socket.setdefaulttimeout(old_timeout)
 
 
 def execute_ip_reputation_aggregator(
@@ -66,7 +57,7 @@ def execute_ip_reputation_aggregator(
 ) -> Dict[str, Any]:
     """Evaluate IP threat score and query active DNSBL reputation feeds."""
     clean_ip = ip_address.strip()
-    is_private = clean_ip in ("127.0.0.1", "::1", "localhost") or clean_ip.startswith(("10.", "192.168."))
+    is_private = is_local_ip(clean_ip)
 
     rev_ip = reverse_ip_for_dnsbl(clean_ip)
     dnsbl_results: List[Dict[str, Any]] = []
