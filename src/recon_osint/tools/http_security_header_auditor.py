@@ -153,11 +153,30 @@ def audit_headers_dictionary(headers_dict: Dict[str, str]) -> Dict[str, Any]:
 
 
 _CLOUD_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_IMDS_V4_NET = ipaddress.ip_network("169.254.0.0/16")
+_IMDS_EC2_V6 = ipaddress.ip_address("fd00:ec2::254")
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
+def _is_unconditionally_blocked_ip(ip_str: str) -> bool:
+    """Return True for cloud IMDS link-local, EC2 IPv6 metadata, or unspecified addresses."""
+    clean = (ip_str or "").strip().strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if addr.is_unspecified:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in _IMDS_V4_NET
+    return addr == _IMDS_EC2_V6 or addr.is_link_local
+
+
 def _validate_external_target_url(target_url: str, *, allow_internal: bool = False) -> Optional[str]:
-    """Reject CR/LF/NUL, non-HTTP(S) schemes, and internal/loopback/cloud-metadata SSRF targets."""
+    """Reject CR/LF/NUL, non-HTTP(S) schemes, cloud metadata/unspecified targets, and internal SSRF."""
     low_raw = (target_url or "").lower()
     if any(ch in (target_url or "") for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
         return "Target URL must not contain CR/LF/NUL control characters."
@@ -170,9 +189,13 @@ def _validate_external_target_url(target_url: str, *, allow_internal: bool = Fal
     hostname = (parsed.hostname or "").strip().rstrip(".").lower()
     if not hostname:
         return "Missing target hostname."
+    if hostname in _CLOUD_METADATA_HOSTS or hostname.endswith(".internal"):
+        return f"Cloud metadata or internal hostname '{hostname}' blocked by SSRF guard."
+    if _is_unconditionally_blocked_ip(hostname):
+        return f"Link-local metadata or unspecified IP target '{hostname}' blocked by SSRF guard."
     if allow_internal:
         return None
-    if hostname == "localhost" or hostname in _CLOUD_METADATA_HOSTS or hostname.endswith((".local", ".internal")):
+    if hostname == "localhost" or hostname.endswith(".local"):
         return f"Internal hostname '{hostname}' blocked by SSRF guard."
     if is_local_ip(hostname):
         return f"Internal or loopback IP target '{hostname}' blocked by SSRF guard."

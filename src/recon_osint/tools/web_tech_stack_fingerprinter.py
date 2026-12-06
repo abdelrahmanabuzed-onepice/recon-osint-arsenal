@@ -1,10 +1,24 @@
 """Web technology stack fingerprinter for frameworks, web servers, and CMS identification."""
 
+from __future__ import annotations
+
 import argparse
+import logging
+import os
 import re
+import ssl
 import sys
 import urllib.request
 from typing import Any, Dict, List, Optional
+
+from recon_osint.tools._privacy import redact_ips_in_text
+from recon_osint.tools.http_security_header_auditor import (
+    _SafeRedirectHandler,
+    _validate_external_target_url,
+)
+
+logger = logging.getLogger(__name__)
+_ORIG_URLOPEN = urllib.request.urlopen
 
 FINGERPRINT_RULES = [
     {"name": "WordPress", "type": "CMS", "html": [r"/wp-content/", r"/wp-includes/", r'name="generator" content="WordPress']},
@@ -55,34 +69,69 @@ def execute_web_tech_stack_fingerprinter(
     raw_html: Optional[str] = None,
     headers: Optional[Dict[str, str]] = None,
     timeout: float = 4.0,
+    verify_ssl: Optional[bool] = None,
+    allow_internal: bool = False,
 ) -> Dict[str, Any]:
-    """Fingerprint web technology stack components from live endpoint or supplied payload."""
+    """Fingerprint web technology stack components with SSRF/redirect guards and privacy scrubbing."""
     resp_headers = headers or {}
     resp_body = raw_html or ""
     fetch_error: Optional[str] = None
+    safe_url = redact_ips_in_text(url) if url else url
 
     if url and not raw_html and not headers:
-        target_url = url if url.startswith(("http://", "https://")) else f"https://{url}"
+        raw_input = url.strip()
+        target_url = raw_input if "://" in raw_input else f"https://{raw_input}"
+        ssrf_reason = _validate_external_target_url(target_url, allow_internal=allow_internal)
+        if ssrf_reason:
+            return {
+                "status": "blocked",
+                "url": redact_ips_in_text(target_url),
+                "technologies_found_count": 0,
+                "technologies": [],
+                "server_banner": None,
+                "error": redact_ips_in_text(ssrf_reason),
+            }
+
+        use_verify = (
+            verify_ssl
+            if verify_ssl is not None
+            else os.environ.get("RECON_TLS_VERIFY", "1").strip().lower() not in {"0", "false", "no", "off"}
+        )
+        ssl_ctx = ssl.create_default_context()
+        if not use_verify:
+            logger.warning("RECON_TLS_VERIFY/verify_ssl disabled TLS checks for tech stack fingerprinting")
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+
         try:
             req = urllib.request.Request(
                 target_url,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ReconOSINT/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            if urllib.request.urlopen is _ORIG_URLOPEN:
+                opener = urllib.request.build_opener(
+                    _SafeRedirectHandler(allow_internal=allow_internal),
+                    urllib.request.HTTPSHandler(context=ssl_ctx),
+                )
+                cm = opener.open(req, timeout=timeout)
+            else:
+                cm = urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+            with cm as response:
                 resp_headers = dict(response.info().items())
                 raw_bytes = response.read(65536)
                 resp_body = raw_bytes.decode("utf-8", errors="replace")
         except Exception as exc:
-            fetch_error = str(exc)
+            fetch_error = redact_ips_in_text(str(exc))
 
     detected_technologies = fingerprint_components(resp_headers, resp_body)
+    raw_banner = resp_headers.get("Server") or resp_headers.get("server")
 
     result: Dict[str, Any] = {
         "status": "error" if fetch_error else "success",
-        "url": url,
+        "url": safe_url,
         "technologies_found_count": len(detected_technologies),
         "technologies": detected_technologies,
-        "server_banner": resp_headers.get("Server") or resp_headers.get("server"),
+        "server_banner": redact_ips_in_text(raw_banner) if raw_banner else raw_banner,
     }
     if fetch_error:
         result["error"] = fetch_error

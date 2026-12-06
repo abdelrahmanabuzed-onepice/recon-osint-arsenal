@@ -382,5 +382,82 @@ def test_whois_rdap_validation_and_http_header_trailing_dot_redirect_ssrf(monkey
         handler.redirect_request(dummy_req, None, 302, "Found", {}, "http://metadata.goog/computeMetadata/v1/")
 
 
+def test_privacy_prose_linux_home_unconditional_imds_and_fingerprinter_ssrf(monkeypatch):
+    import socket
+    import threading
+    from recon_osint.tools._privacy import is_local_ip, redact_ips_in_text
+    from recon_osint.tools.http_security_header_auditor import _SafeRedirectHandler
+
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+
+    sample = (
+        "Token bucket ok; Basic docs ready; bind=0.0.0.0:8080; home=/home/abdelrahman/bin; "
+        "--password=\"qSec!\" {\"client_secret\": \"sec_12345\", \"Proxy-Authorization\": \"Basic dXNlcjpwYXNz\"} "
+        "x-goog-api-key: raw_goog_1 Authorization: raw_hdr_2 "
+        "ci=ghs_serviceToken1234 pat=github_pat_1234567890abcd hf=hf_abcdef123456"
+    )
+    once = redact_ips_in_text(sample)
+    assert redact_ips_in_text(once) == once
+    assert "Token bucket ok" in once
+    assert "Basic docs ready" in once
+    assert "bind=0.0.0.0:8080" in once
+    assert "/home/[REDACTED-USER]/bin" in once
+    assert "abdelrahman" not in once
+    assert "--password=\"[REDACTED]\"" in once
+    assert "\"client_secret\": \"[REDACTED]\"" in once
+    assert "\"Proxy-Authorization\": \"Basic [REDACTED]\"" in once
+    for leaked in ("qSec!", "sec_12345", "dXNlcjpwYXNz", "raw_goog_1", "raw_hdr_2", "ghs_serviceToken1234", "github_pat_1234567890abcd", "hf_abcdef123456"):
+        assert leaked not in once
+
+    # Cloud IMDS & unspecified IP SSRF must be unconditionally blocked even with allow_internal=True
+    for imds_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://0.0.0.0:8080/admin",
+    ):
+        hdr_res = execute_http_security_header_auditor(url=imds_url, allow_internal=True)
+        assert hdr_res["status"] == "blocked"
+        fp_res = execute_web_tech_stack_fingerprinter(url=imds_url, allow_internal=True)
+        assert fp_res["status"] == "blocked"
+
+    # Non-allow_internal blocks localhost/file before touching network, while allow_internal=True allows 127.0.0.1 loopback server
+    for blocked_url in ("http://127.0.0.1:8000/", "file:///etc/passwd", "https://example.com/ok%0d%0a"):
+        fp_blk = execute_web_tech_stack_fingerprinter(url=blocked_url)
+        assert fp_blk["status"] == "blocked"
+
+    # Start loopback HTTP mock returning Nginx + React headers/HTML and public IP server banner
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def _serve_fp():
+        conn, _ = srv.accept()
+        with conn:
+            _ = conn.recv(1024)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Server: nginx/203.0.113.77\r\n"
+                b"Content-Type: text/html\r\n"
+                b"Connection: close\r\n\r\n"
+                b"<div data-reactroot>App</div>"
+            )
+
+    t = threading.Thread(target=_serve_fp, daemon=True)
+    t.start()
+    try:
+        fp_ok = execute_web_tech_stack_fingerprinter(url=f"http://127.0.0.1:{port}/", allow_internal=True, timeout=2.0)
+        assert fp_ok["status"] == "success"
+        names = {item["name"] for item in fp_ok["technologies"]}
+        assert "Nginx" in names and "React" in names
+        assert "203.0.113.77" not in (fp_ok["server_banner"] or "")
+        assert "[REDACTED-IP]" in (fp_ok["server_banner"] or "")
+    finally:
+        srv.close()
+        t.join(timeout=1.0)
+
+
 
 
