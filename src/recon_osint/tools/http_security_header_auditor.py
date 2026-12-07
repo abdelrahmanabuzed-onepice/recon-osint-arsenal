@@ -76,6 +76,12 @@ def _evaluate_header_weaknesses(normalized: Dict[str, str]) -> List[Dict[str, An
                 "issue": "CSP permits 'unsafe-inline' or 'unsafe-eval', weakening XSS defense.",
                 "penalty": 10,
             })
+        elif re.search(r"(?:^|;)\s*(?:default-src|script-src)(?:\s+[^;]*?)?\s+\*(?:\s|;|$)", csp_low):
+            weaknesses.append({
+                "header": "Content-Security-Policy (CSP)",
+                "issue": "CSP uses wildcard '*' source in default-src or script-src.",
+                "penalty": 10,
+            })
 
     xcto = normalized.get("x-content-type-options", "").strip().lower()
     if xcto and xcto != "nosniff":
@@ -193,12 +199,7 @@ def _validate_external_target_url(target_url: str, *, allow_internal: bool = Fal
         return f"Cloud metadata or internal hostname '{hostname}' blocked by SSRF guard."
     if _is_unconditionally_blocked_ip(hostname):
         return f"Link-local metadata or unspecified IP target '{hostname}' blocked by SSRF guard."
-    if allow_internal:
-        return None
-    if hostname == "localhost" or hostname.endswith(".local"):
-        return f"Internal hostname '{hostname}' blocked by SSRF guard."
-    if is_local_ip(hostname):
-        return f"Internal or loopback IP target '{hostname}' blocked by SSRF guard."
+    resolved_ips: List[str] = []
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
@@ -208,8 +209,18 @@ def _validate_external_target_url(target_url: str, *, allow_internal: bool = Fal
             infos = []
         for info in infos:
             resolved_ip = info[4][0]
-            if is_local_ip(resolved_ip):
-                return f"Hostname resolved to internal address '{resolved_ip}'; blocked by SSRF guard."
+            if _is_unconditionally_blocked_ip(resolved_ip):
+                return f"Hostname resolved to blocked metadata/unspecified address '{redact_ips_in_text(resolved_ip)}'; blocked by SSRF guard."
+            resolved_ips.append(resolved_ip)
+    if allow_internal:
+        return None
+    if hostname == "localhost" or hostname.endswith((".local", ".localdomain", ".onion", ".home.arpa", ".lan", ".arpa")):
+        return f"Internal or reserved hostname '{hostname}' blocked by SSRF guard."
+    if is_local_ip(hostname):
+        return f"Internal or loopback IP target '{hostname}' blocked by SSRF guard."
+    for resolved_ip in resolved_ips:
+        if is_local_ip(resolved_ip):
+            return f"Hostname resolved to internal address '{resolved_ip}'; blocked by SSRF guard."
     return None
 
 

@@ -459,5 +459,63 @@ def test_privacy_prose_linux_home_unconditional_imds_and_fingerprinter_ssrf(monk
         t.join(timeout=1.0)
 
 
+def test_port_scanner_ssrf_dnsbl_validation_csp_wildcard_and_cli_secret_privacy(monkeypatch):
+    import socket
+    import threading
+    from recon_osint.tools._privacy import redact_ips_in_text
+    from recon_osint.tools.http_security_header_auditor import audit_headers_dictionary
+    from recon_osint.tools.ip_reputation_aggregator import reverse_ip_for_dnsbl
 
+    # Privacy CLI whitespace secret_key + short sk- token + preserved :: / 0.0.0.0
+    txt = redact_ips_in_text("--secret-key mySKey99 sk-proj-short123456 :: 0.0.0.0 198.51.100.77")
+    assert txt == redact_ips_in_text(txt)
+    assert "mySKey99" not in txt
+    assert "sk-proj-short123456" not in txt
+    assert ":: 0.0.0.0" in txt
+    assert "[REDACTED-IP]" in txt and "198.51.100.77" not in txt
+
+    # HTTP header CSP wildcard detection & reserved suffix SSRF blocking
+    csp_res = audit_headers_dictionary({"Content-Security-Policy": "default-src 'self'; script-src * https:"})
+    assert any("wildcard" in w["issue"].lower() for w in csp_res["weaknesses"])
+    for resv in ("https://service.onion/", "https://host.home.arpa/", "http://bad.localdomain/"):
+        blk_hdr = execute_http_security_header_auditor(url=resv)
+        assert blk_hdr["status"] == "blocked"
+
+    # Port scanner blocks metadata/CRLF/reserved hosts + invalid ports, and redacts public banner IP
+    for bad_host in ("169.254.169.254", "metadata.google.internal", "100.100.100.200", "host.onion", "host\r\n"):
+        blk = execute_port_vulnerability_scanner(target_host=bad_host, ports=[80])
+        assert blk["status"] == "blocked"
+    bad_ports = execute_port_vulnerability_scanner(target_host="127.0.0.1", ports=[0, 70000])
+    assert bad_ports["status"] == "error"
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv_port = srv.getsockname()[1]
+
+    def _serve_banner():
+        conn, _ = srv.accept()
+        with conn:
+            conn.sendall(b"220 mail.example (203.0.113.88) ESMTP Ready\r\n")
+
+    t = threading.Thread(target=_serve_banner, daemon=True)
+    t.start()
+    try:
+        scan_ok = execute_port_vulnerability_scanner(target_host="127.0.0.1", ports=[srv_port], timeout=2.0)
+        assert scan_ok["status"] == "success"
+        assert scan_ok["open_ports_count"] == 1
+        banner = scan_ok["open_ports"][0]["banner"] or ""
+        assert "203.0.113.88" not in banner
+        assert "[REDACTED-IP]" in banner
+    finally:
+        srv.close()
+        t.join(timeout=1.0)
+
+    # IP reputation input validation + IPv4-mapped DNSBL reversal
+    assert reverse_ip_for_dnsbl("999.999.999.999") is None
+    assert reverse_ip_for_dnsbl("::ffff:198.51.100.12") == "12.100.51.198"
+    bad_rep = execute_ip_reputation_aggregator(ip_address="999.999.999.999", check_dnsbl=False)
+    assert bad_rep["status"] == "error"
+    crlf_rep = execute_ip_reputation_aggregator(ip_address="127.0.0.1\r\n", check_dnsbl=False)
+    assert crlf_rep["status"] == "error"
 

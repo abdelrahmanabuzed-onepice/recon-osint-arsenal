@@ -1,6 +1,9 @@
 """IP reputation aggregator and DNSBL threat indicator evaluation engine."""
 
+from __future__ import annotations
+
 import argparse
+import ipaddress
 import socket
 import sys
 import threading
@@ -20,11 +23,17 @@ DNSBL_ZONES = [
 
 
 def reverse_ip_for_dnsbl(ip_str: str) -> Optional[str]:
-    """Convert IPv4 address into reversed octet string for DNSBL query."""
-    parts = ip_str.strip().split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
-        return ".".join(reversed(parts))
-    return None
+    """Convert valid IPv4 (or ::ffff:-mapped IPv4) address into reversed octet string for DNSBL query."""
+    clean = (ip_str or "").strip().strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is None:
+            return None
+        addr = addr.ipv4_mapped
+    return ".".join(reversed(str(addr).split(".")))
 
 
 def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 2.0) -> Dict[str, Any]:
@@ -56,7 +65,35 @@ def execute_ip_reputation_aggregator(
     timeout: float = 2.0,
 ) -> Dict[str, Any]:
     """Evaluate IP threat score and query active DNSBL reputation feeds."""
-    clean_ip = ip_address.strip()
+    raw = ip_address or ""
+    low_raw = raw.lower()
+    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+        return {
+            "status": "error",
+            "ip": None,
+            "error": "IP input contains forbidden control characters (CRLF/NUL).",
+            "threat_score": 0,
+            "threat_level": "UNKNOWN",
+            "dnsbl_queries_count": 0,
+            "dnsbl_listings_count": 0,
+            "dnsbl_results": [],
+        }
+
+    clean_ip = raw.strip().strip("[]").split("%", 1)[0]
+    try:
+        ipaddress.ip_address(clean_ip)
+    except ValueError:
+        return {
+            "status": "error",
+            "ip": redact_ips_in_text(raw.strip()),
+            "error": "Invalid IPv4 or IPv6 address supplied.",
+            "threat_score": 0,
+            "threat_level": "UNKNOWN",
+            "dnsbl_queries_count": 0,
+            "dnsbl_listings_count": 0,
+            "dnsbl_results": [],
+        }
+
     is_private = is_local_ip(clean_ip)
 
     rev_ip = reverse_ip_for_dnsbl(clean_ip)
