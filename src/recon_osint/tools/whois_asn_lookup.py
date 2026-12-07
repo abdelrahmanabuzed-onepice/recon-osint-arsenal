@@ -11,9 +11,21 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from recon_osint.tools._privacy import is_local_ip, redact_ips_in_text
+from recon_osint.tools.http_security_header_auditor import _SafeRedirectHandler
 
 _DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 _INTERNAL_HOSTS = {"localhost", "metadata.google.internal", "metadata.goog", "instance-data"}
+_RESERVED_SUFFIXES = (
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".localhost",
+    ".onion",
+    ".home.arpa",
+    ".lan",
+    ".arpa",
+)
+_ORIG_URLOPEN = urllib.request.urlopen
 
 
 def _classify_rdap_target(raw_query: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -35,7 +47,7 @@ def _classify_rdap_target(raw_query: str) -> Tuple[Optional[str], Optional[str],
         pass
 
     domain = clean.lower()
-    if domain in _INTERNAL_HOSTS or domain.endswith((".local", ".internal", ".localhost")):
+    if domain in _INTERNAL_HOSTS or domain.endswith(_RESERVED_SUFFIXES):
         return None, domain, f"Internal host '{domain}' blocked from external RDAP lookup."
     if not _DOMAIN_RE.match(domain):
         return None, domain, "Target query must be a valid public IP address or domain name."
@@ -56,9 +68,14 @@ def query_rdap_endpoint(query_target: str, timeout: float = 5.0) -> Optional[Dic
             url,
             headers={"Accept": "application/rdap+json", "User-Agent": "ReconOSINT/1.0"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data
+        if urllib.request.urlopen is _ORIG_URLOPEN:
+            opener = urllib.request.build_opener(_SafeRedirectHandler(allow_internal=False))
+            cm = opener.open(req, timeout=timeout)
+        else:
+            cm = urllib.request.urlopen(req, timeout=timeout)
+        with cm as resp:
+            data = json.loads(resp.read(1048576).decode("utf-8"))
+            return data if isinstance(data, dict) else None
     except Exception:
         return None
 
@@ -132,7 +149,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"CIDR Range: {result['cidr_range']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"WHOIS lookup error: {exc}\n")
+        sys.stderr.write(f"WHOIS lookup error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

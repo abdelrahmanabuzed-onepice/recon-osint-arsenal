@@ -1,14 +1,23 @@
 """DNS AXFR zone transfer auditor for misconfigured authoritative nameservers."""
 
+from __future__ import annotations
+
 import argparse
 import socket
 import struct
 import sys
 from typing import Any, Dict, List, Optional
 
+from recon_osint.tools._privacy import redact_ip_address, redact_ips_in_text
+from recon_osint.tools.http_security_header_auditor import _is_unconditionally_blocked_ip
+
 
 def build_dns_axfr_query(domain: str) -> bytes:
     """Construct standard RFC 1035 AXFR query packet (QTYPE=252, QCLASS=1) with 2-byte TCP length prefix."""
+    clean = (domain or "").strip().strip(".")
+    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00")) or len(clean) > 253:
+        raise ValueError("Invalid domain name supplied for DNS AXFR query.")
+
     tx_id = 0x1337
     flags = 0x0000  # Standard query
     qdcount = 1
@@ -18,10 +27,15 @@ def build_dns_axfr_query(domain: str) -> bytes:
 
     header = struct.pack("!HHHHHH", tx_id, flags, qdcount, ancount, nscount, arcount)
 
-    # Encode domain into DNS labels
+    # Encode domain into DNS labels cleanly (supports IDNA and rejects oversized/empty labels)
     qname = b""
-    for part in domain.strip(".").split("."):
-        encoded_part = part.encode("ascii")
+    labels = clean.split(".")
+    for part in labels:
+        if not part:
+            raise ValueError("Invalid empty DNS label in domain name.")
+        encoded_part = part.encode("idna")
+        if not 1 <= len(encoded_part) <= 63:
+            raise ValueError(f"DNS label length out of range (1..63 bytes): {part!r}")
         qname += bytes([len(encoded_part)]) + encoded_part
     qname += b"\x00"
 
@@ -34,37 +48,72 @@ def build_dns_axfr_query(domain: str) -> bytes:
     return prefix + payload
 
 
+def _recv_exact(sock: socket.socket, length: int) -> bytes:
+    """Read up to *length* bytes across fragmented TCP packets cleanly."""
+    chunks: List[bytes] = []
+    remaining = max(0, int(length))
+    while remaining > 0:
+        piece = sock.recv(min(remaining, 4096))
+        if not piece:
+            break
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks)
+
+
 def test_axfr_transfer(nameserver_ip: str, domain: str, timeout: float = 3.0) -> Dict[str, Any]:
-    """Test TCP port 53 on nameserver for AXFR response."""
+    """Test TCP port 53 on nameserver for AXFR response safely."""
+    safe_ns = redact_ip_address(nameserver_ip)
+    if _is_unconditionally_blocked_ip(nameserver_ip):
+        return {
+            "nameserver": safe_ns,
+            "vulnerable": False,
+            "records_received": 0,
+            "error": "Blocked cloud metadata or unspecified IP target.",
+        }
+
     axfr_packet = build_dns_axfr_query(domain)
     vulnerable = False
     records_received = 0
-    error_msg = None
+    error_msg: Optional[str] = None
 
     try:
         with socket.create_connection((nameserver_ip, 53), timeout=timeout) as sock:
             sock.sendall(axfr_packet)
-            raw_len = sock.recv(2)
+            raw_len = _recv_exact(sock, 2)
             if len(raw_len) == 2:
                 resp_len = struct.unpack("!H", raw_len)[0]
-                resp_data = sock.recv(resp_len)
-                if len(resp_data) >= 6:
-                    flags = struct.unpack("!H", resp_data[2:4])[0]
-                    rcode = flags & 0x000F
-                    ancount = struct.unpack("!H", resp_data[6:8])[0] if len(resp_data) >= 8 else 0
-                    # RCODE 0 = NoError, RCODE 5 = Refused
-                    if rcode == 0 and ancount > 0:
-                        vulnerable = True
-                        records_received = ancount
+                if 0 < resp_len <= 65535:
+                    resp_data = _recv_exact(sock, resp_len)
+                    if len(resp_data) >= 8:
+                        flags = struct.unpack("!H", resp_data[2:4])[0]
+                        rcode = flags & 0x000F
+                        ancount = struct.unpack("!H", resp_data[6:8])[0]
+                        # RCODE 0 = NoError, RCODE 5 = Refused
+                        if rcode == 0 and ancount > 0:
+                            vulnerable = True
+                            records_received = ancount
     except Exception as exc:
-        error_msg = str(exc)
+        error_msg = redact_ips_in_text(str(exc))
 
     return {
-        "nameserver": nameserver_ip,
+        "nameserver": safe_ns,
         "vulnerable": vulnerable,
         "records_received": records_received,
         "error": error_msg,
     }
+
+
+def _resolve_nameserver_ip(ns: str) -> str:
+    """Resolve nameserver hostname via IPv4/IPv6 getaddrinfo, falling back cleanly."""
+    clean = (ns or "").strip().strip("[]")
+    try:
+        infos = socket.getaddrinfo(clean, 53, type=socket.SOCK_STREAM)
+        if infos:
+            return str(infos[0][4][0])
+    except OSError:
+        pass
+    return clean
 
 
 def execute_dns_zone_transfer_checker(
@@ -73,19 +122,40 @@ def execute_dns_zone_transfer_checker(
     timeout: float = 3.0,
 ) -> Dict[str, Any]:
     """Audit authoritative nameservers for DNS AXFR zone transfer vulnerabilities."""
-    clean_domain = domain.strip().lower()
+    clean_domain = (domain or "").strip().lower()
+    if any(ch in clean_domain for ch in ("\r", "\n", "\x00")) or not clean_domain.strip("."):
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(clean_domain),
+            "nameservers_tested_count": 0,
+            "vulnerable_count": 0,
+            "axfr_open": False,
+            "results": [],
+            "error": "Invalid or empty target domain supplied.",
+        }
+
+    try:
+        build_dns_axfr_query(clean_domain)
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(clean_domain),
+            "nameservers_tested_count": 0,
+            "vulnerable_count": 0,
+            "axfr_open": False,
+            "results": [],
+            "error": redact_ips_in_text(str(exc)),
+        }
+
     target_ns = nameservers or ["8.8.8.8", "1.1.1.1"]
 
     ns_results: List[Dict[str, Any]] = []
     vulnerable_count = 0
 
     for ns in target_ns:
-        try:
-            ns_ip = socket.gethostbyname(ns)
-        except socket.gaierror:
-            ns_ip = ns
+        ns_ip = _resolve_nameserver_ip(ns)
         res = test_axfr_transfer(ns_ip, clean_domain, timeout=timeout)
-        res["nameserver_host"] = ns
+        res["nameserver_host"] = redact_ips_in_text(str(ns))
         if res["vulnerable"]:
             vulnerable_count += 1
         ns_results.append(res)
@@ -126,9 +196,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         for r in result["results"]:
             status_text = "VULNERABLE (Zone Leak)" if r["vulnerable"] else "SECURE (Refused/Closed)"
             print(f"  - NS {r['nameserver_host']} ({r['nameserver']}): {status_text}")
-        return 0
+        return 0 if result["status"] == "success" else 1
     except Exception as exc:
-        sys.stderr.write(f"Zone transfer checker error: {exc}\n")
+        sys.stderr.write(f"Zone transfer checker error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

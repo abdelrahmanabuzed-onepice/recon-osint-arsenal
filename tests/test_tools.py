@@ -519,3 +519,120 @@ def test_port_scanner_ssrf_dnsbl_validation_csp_wildcard_and_cli_secret_privacy(
     crlf_rep = execute_ip_reputation_aggregator(ip_address="127.0.0.1\r\n", check_dnsbl=False)
     assert crlf_rep["status"] == "error"
 
+
+def test_cycle_236_privacy_email_ssrf_honest_failure_dns_axfr_and_cve_extraction(monkeypatch):
+    import socket
+    import struct
+    import threading
+    import urllib.request
+    from recon_osint.tools._privacy import redact_ips_in_text
+    from recon_osint.tools.dns_zone_transfer_checker import (
+        build_dns_axfr_query,
+        test_axfr_transfer,
+    )
+
+    # 1. Privacy regex fixes: filename/dot IPv4 redaction, 5-octet preservation, private_key, bracket/semicolon limits
+    raw = (
+        r"[--private-key priv_9911] auth=AQ.Abcdef123456 sg=SG.Abcdef123456 file=host_203.0.113.5.log "
+        r"oid=1.2.3.4.5 PATH=C:\Users\abdelrahman\bin;C:\Users\<USER>\ok;/home/abdelrahman/bin;/home/<USER>/ok"
+    )
+    cleaned = redact_ips_in_text(raw)
+    assert redact_ips_in_text(cleaned) == cleaned
+    for leaked in ("priv_9911", "AQ.Abcdef123456", "SG.Abcdef123456", "203.0.113.5", "abdelrahman"):
+        assert leaked not in cleaned
+    assert r"[--private-key [REDACTED]]" in cleaned
+    assert "[REDACTED-IP].log" in cleaned
+    assert "oid=1.2.3.4.5" in cleaned
+    assert r"C:\Users\[REDACTED-USER]\bin;C:\Users\<USER>\ok" in cleaned
+    assert "/home/[REDACTED-USER]/bin;/home/<USER>/ok" in cleaned
+
+    # 2. Email OSINT harvester SSRF guard & honest offline failure (never fabricates example.com emails)
+    called = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: called.append(a))
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/",
+        "file:///etc/passwd",
+        "http://hidden.onion/",
+        "https://example.com/a%0d%0a",
+    ):
+        blk = execute_email_osint_harvester(url=bad_url)
+        assert blk["status"] == "blocked"
+        assert blk["emails_found_count"] == 0
+    assert called == []
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("dial 198.51.100.77 refused")),
+    )
+    off = execute_email_osint_harvester(url="https://198.51.100.77/contact")
+    assert off["status"] == "error"
+    assert off["emails_found_count"] == 0
+    assert off["emails"] == []
+    assert "198.51.100.77" not in (off["error"] or "")
+    assert "[REDACTED-IP]" in (off["error"] or "")
+    monkeypatch.undo()
+
+    # 3. WHOIS RDAP blocks extended reserved suffixes
+    for reserved in ("hidden.onion", "box.home.arpa", "node.localdomain", "host.lan", "1.2.3.4.in-addr.arpa"):
+        wres = execute_whois_asn_lookup(query=reserved)
+        assert wres["status"] == "blocked"
+
+    # 4. DNS AXFR validation, IDNA encoding, metadata blocking, IP redaction, and fragmented TCP read
+    assert build_dns_axfr_query("example.com")[:2]
+    for bad_dom in ("..", "bad\r\nexample.com", ""):
+        bad_axfr = execute_dns_zone_transfer_checker(domain=bad_dom, nameservers=["127.0.0.1"])
+        assert bad_axfr["status"] == "error"
+
+    blk_ns = test_axfr_transfer("169.254.169.254", "example.com")
+    assert blk_ns["vulnerable"] is False
+    assert "Blocked" in (blk_ns["error"] or "")
+
+    pub_ns = execute_dns_zone_transfer_checker(domain="example.com", nameservers=["203.0.113.55"], timeout=0.05)
+    assert pub_ns["results"][0]["nameserver"] == "[REDACTED-IP]"
+    assert "203.0.113.55" not in str(pub_ns)
+
+    # Fake AXFR TCP responder on loopback testing 2-byte length + RCODE=0, ANCOUNT=3
+    dns_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    dns_srv.bind(("127.0.0.1", 0))
+    dns_srv.listen(1)
+    dns_port = dns_srv.getsockname()[1]
+
+    def _serve_axfr():
+        conn, _ = dns_srv.accept()
+        with conn:
+            _ = conn.recv(512)
+            # TXID=0x1337, FLAGS=0x8400 (response, AA, RCODE=0), QD=1, AN=3, NS=0, AR=0
+            body = struct.pack("!HHHHHH", 0x1337, 0x8400, 1, 3, 0, 0) + b"\x00\x00"
+            conn.sendall(struct.pack("!H", len(body)) + body[:4])
+            conn.sendall(body[4:])
+
+    t = threading.Thread(target=_serve_axfr, daemon=True)
+    t.start()
+    try:
+        real_create_conn = socket.create_connection
+        monkeypatch.setattr(
+            socket,
+            "create_connection",
+            lambda addr, timeout=None: real_create_conn(("127.0.0.1", dns_port), timeout=timeout),
+        )
+        axfr_hit = test_axfr_transfer("127.0.0.1", "example.com", timeout=2.0)
+        assert axfr_hit["vulnerable"] is True
+        assert axfr_hit["records_received"] == 3
+    finally:
+        monkeypatch.undo()
+        dns_srv.close()
+        t.join(timeout=1.0)
+
+    # 5. CVE service correlator extracts version from banner even when service_name is provided, plus Exim/x.y.z
+    nginx_res = execute_cve_service_correlator(banner="Server: nginx/1.18.0", service_name="Nginx")
+    assert nginx_res["extracted_version"] == "1.18.0"
+    assert any(v["cve"] == "CVE-2021-23017" for v in nginx_res["vulnerabilities"])
+
+    exim_res = execute_cve_service_correlator(banner="220 ESMTP Exim/4.93 Ready")
+    assert exim_res["matched_service"] == "Exim"
+    assert exim_res["extracted_version"] == "4.93"
+    assert any(v["cve"] == "CVE-2020-28018" for v in exim_res["vulnerabilities"])
+
+

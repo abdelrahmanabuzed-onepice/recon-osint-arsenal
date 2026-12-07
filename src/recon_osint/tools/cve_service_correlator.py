@@ -38,7 +38,7 @@ KNOWN_CVE_DATABASE = [
     },
     {
         "service": "Exim",
-        "regex": r"Exim ([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+        "regex": r"Exim(?:/|\s+)([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
         "vulnerabilities": [
             {"cve": "CVE-2020-28018", "name": "21Nails Executable Memory", "affected": "< 4.94.2", "severity": "CRITICAL", "score": 9.8},
         ],
@@ -99,6 +99,10 @@ def execute_cve_service_correlator(
         if service_name and service_name.lower() in svc.lower():
             matched_entry = entry
             matched_service = svc
+            if not extracted_version:
+                match = re.search(entry["regex"], target_text, re.IGNORECASE)
+                if match:
+                    extracted_version = match.group(1)
             break
 
         match = re.search(entry["regex"], target_text, re.IGNORECASE)
@@ -171,7 +175,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  - [{v['severity']} {v['score']}] {v['cve']}: {v['name']} (Affects: {v['affected']})")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"CVE correlator error: {exc}\n")
+        sys.stderr.write(f"CVE correlator error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 
