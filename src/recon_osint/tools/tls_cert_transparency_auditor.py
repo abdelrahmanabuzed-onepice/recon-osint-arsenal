@@ -7,17 +7,35 @@ import datetime
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import sys
 from typing import Any, Dict, List, Optional
 
-from recon_osint.tools._privacy import is_local_ip, redact_ip_address, redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    is_local_ip,
+    redact_ip_address,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 
 logger = logging.getLogger(__name__)
 
 _WEAK_TLS_VERSIONS = {"SSLv2", "SSLv3", "TLSv1", "TLSv1.0", "TLSv1.1"}
-_CLOUD_METADATA_HOSTS = {"metadata.google.internal", "metadata.goog", "instance-data"}
+_WEAK_TLS_CIPHER_RE = re.compile(
+    r"(?:^|[-_])(?:EXP(?:ORT)?|ADH|AECDH|RC2|RC4|DES(?:[-_]CBC3)?|3DES|NULL|MD5)(?:$|[-_])",
+    re.IGNORECASE,
+)
+_CLOUD_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+}
 _TLS_INTERCEPTION_SIGNATURES = (
     ("avast web/mail shield", "Avast Web/Mail Shield"),
     ("avg web/mail shield", "AVG Web/Mail Shield"),
@@ -27,7 +45,12 @@ _TLS_INTERCEPTION_SIGNATURES = (
     ("zscaler", "Zscaler Inspection Proxy"),
     ("netskope", "Netskope Proxy"),
     ("fortinet", "Fortinet SSL Inspection"),
+    ("sophos", "Sophos SSL Inspection"),
+    ("palo alto", "Palo Alto SSL Decryption"),
     ("do_not_trust_fiddlerroot", "Fiddler Root Proxy"),
+    ("charles proxy", "Charles Proxy Root"),
+    ("mitmproxy", "mitmproxy SSL Inspection"),
+    ("burp suite", "PortSwigger Burp CA"),
 )
 
 
@@ -66,7 +89,11 @@ def _parse_cert_expiry(not_after: str) -> Dict[str, Any]:
             "expiring_soon": 0 <= days <= 30,
         }
     except ValueError as exc:
-        logger.warning("Unable to parse certificate notAfter timestamp %r: %s", not_after, exc)
+        logger.warning(
+            "Unable to parse certificate notAfter timestamp %s: %s",
+            redact_ips_in_text(str(not_after)),
+            redact_ips_in_text(str(exc)),
+        )
         return {"days_until_expiry": None, "is_expired": None, "expiring_soon": False}
 
 
@@ -90,24 +117,44 @@ def execute_tls_cert_transparency_auditor(
     verify_ssl: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Connect to TLS endpoint with verified TLS by default, inspect SANs, issuer, and expiry."""
-    if any(ch in hostname for ch in ("\r", "\n", "\x00")) or "%0d" in hostname.lower() or "%0a" in hostname.lower():
-        raise ValueError("Target hostname contains forbidden control characters (CRLF/NUL)")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"Port must be between 1 and 65535, got {port!r}")
+    timeout = validate_positive_timeout(timeout, label="TLS timeout")
+    if not isinstance(hostname, str) or has_control_or_encoded_ctl(hostname):
+        raise ValueError("Target hostname contains forbidden control characters (CRLF/tab/NUL)")
     clean_host = hostname.strip().lower().rstrip(".")
     unbracketed = clean_host[1:-1] if clean_host.startswith("[") and clean_host.endswith("]") else clean_host
-    if not unbracketed:
-        raise ValueError("Target hostname cannot be empty")
-    if unbracketed in _CLOUD_METADATA_HOSTS:
-        raise ValueError(f"Refusing cloud metadata host: {unbracketed!r}")
+    if not unbracketed or any(ch.isspace() for ch in unbracketed) or any(tok in unbracketed for tok in ("@", "/", "\\", "?", "#", ";")):
+        raise ValueError("Target hostname cannot be empty or contain whitespace/delimiters")
+    if unbracketed in _CLOUD_METADATA_HOSTS or unbracketed.endswith((".local", ".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa")):
+        raise ValueError(f"Refusing cloud metadata or reserved host: {unbracketed!r}")
+    ip_tok = unbracketed.split("%", 1)[0]
+    addr = None
     try:
-        addr = ipaddress.ip_address(unbracketed.split("%", 1)[0])
+        addr = ipaddress.ip_address(ip_tok)
+    except ValueError:
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(ip_tok))
+        except OSError:
+            addr = None
+    if addr is not None:
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
             addr = addr.ipv4_mapped
-        if addr.is_link_local or str(addr) == "100.100.100.200":
-            raise ValueError(f"Refusing link-local/metadata IP: {redact_ip_address(str(addr))}")
-    except ValueError as exc:
-        if "Refusing" in str(exc):
-            raise
+        if addr.is_link_local or addr.is_unspecified or addr.is_multicast or str(addr) in {"100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254"}:
+            raise ValueError(f"Refusing link-local/metadata/unspecified IP: {redact_ip_address(str(addr))}")
+    else:
+        try:
+            for info in socket.getaddrinfo(unbracketed, port, type=socket.SOCK_STREAM):
+                res_ip = str(info[4][0]).split("%", 1)[0]
+                res_addr = ipaddress.ip_address(res_ip)
+                if isinstance(res_addr, ipaddress.IPv6Address) and res_addr.ipv4_mapped is not None:
+                    res_addr = res_addr.ipv4_mapped
+                if res_addr.is_link_local or res_addr.is_unspecified or res_addr.is_multicast or str(res_addr) in {"100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254"}:
+                    raise ValueError(f"Hostname resolved to blocked metadata/unspecified IP: {redact_ip_address(str(res_addr))}")
+        except OSError:
+            pass
     clean_host = unbracketed
+    sni_host = clean_host.split("%", 1)[0]
     use_verify = _resolve_verify_ssl(verify_ssl)
 
     ctx = ssl.create_default_context()
@@ -123,12 +170,12 @@ def execute_tls_cert_transparency_auditor(
 
     try:
         with socket.create_connection((clean_host, port), timeout=timeout) as sock:
-            with ctx.wrap_socket(sock, server_hostname=clean_host) as ssock:
+            with ctx.wrap_socket(sock, server_hostname=sni_host) as ssock:
                 live_captured = True
                 tls_verified = bool(use_verify and ctx.verify_mode == ssl.CERT_REQUIRED)
                 peer_dict = ssock.getpeercert() or {}
 
-                sans = [entry[1] for entry in peer_dict.get("subjectAltName", []) if len(entry) > 1]
+                sans = [redact_ips_in_text(str(entry[1])) for entry in peer_dict.get("subjectAltName", []) if len(entry) > 1]
                 issuer_dict: Dict[str, str] = {}
                 for group in peer_dict.get("issuer", []):
                     for item in group:
@@ -173,6 +220,9 @@ def execute_tls_cert_transparency_auditor(
 
     cipher_tuple = cert_info.get("cipher")
     cipher_suite = cipher_tuple[0] if isinstance(cipher_tuple, (tuple, list)) and cipher_tuple else None
+    weak_cipher = bool(cipher_suite and _WEAK_TLS_CIPHER_RE.search(str(cipher_suite)))
+    if weak_cipher:
+        warnings.append(f"Weak TLS cipher suite negotiated: {cipher_suite}")
 
     return {
         "status": "success",
@@ -182,6 +232,7 @@ def execute_tls_cert_transparency_auditor(
         "tls_verified": tls_verified,
         "tls_version": tls_version,
         "cipher_suite": cipher_suite,
+        "weak_cipher": weak_cipher,
         "tls_interception_detected": interception_vendor is not None,
         "tls_interception_vendor": interception_vendor,
         "issuer": issuer_map,
@@ -234,7 +285,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  [WARN] {warn}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"TLS auditor error: {exc}\n")
+        sys.stderr.write(f"TLS auditor error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

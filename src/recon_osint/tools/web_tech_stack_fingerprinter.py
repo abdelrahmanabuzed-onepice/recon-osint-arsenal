@@ -11,7 +11,11 @@ import sys
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from recon_osint.tools._privacy import redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 from recon_osint.tools.http_security_header_auditor import (
     _SafeRedirectHandler,
     _validate_external_target_url,
@@ -73,12 +77,46 @@ def execute_web_tech_stack_fingerprinter(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Fingerprint web technology stack components with SSRF/redirect guards and privacy scrubbing."""
-    resp_headers = headers or {}
+    resp_headers = dict(headers) if headers else {}
     resp_body = raw_html or ""
     fetch_error: Optional[str] = None
-    safe_url = redact_ips_in_text(url) if url else url
+    live_fetch = False
+    safe_url = redact_ips_in_text(url) if isinstance(url, str) else None
 
-    if url and not raw_html and not headers:
+    if url is None and not raw_html and not headers:
+        return {
+            "status": "error",
+            "url": None,
+            "technologies_found_count": 0,
+            "technologies": [],
+            "server_banner": None,
+            "live_fetch": False,
+            "headers_captured": False,
+            "body_captured": False,
+            "error": "No input supplied: pass a url, or raw_html/headers to fingerprint.",
+        }
+
+    if url is not None and not raw_html and not headers:
+        if not isinstance(url, str) or has_control_or_encoded_ctl(url):
+            return {
+                "status": "blocked",
+                "url": redact_ips_in_text(url.strip()) if isinstance(url, str) else "[INVALID]",
+                "technologies_found_count": 0,
+                "technologies": [],
+                "server_banner": None,
+                "error": "Target URL must not contain control characters (CRLF/tab/NUL).",
+            }
+        try:
+            timeout = validate_positive_timeout(timeout, label="HTTP timeout")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "url": safe_url,
+                "technologies_found_count": 0,
+                "technologies": [],
+                "server_banner": None,
+                "error": str(exc),
+            }
         raw_input = url.strip()
         target_url = raw_input if "://" in raw_input else f"https://{raw_input}"
         ssrf_reason = _validate_external_target_url(target_url, allow_internal=allow_internal)
@@ -120,6 +158,7 @@ def execute_web_tech_stack_fingerprinter(
                 resp_headers = dict(response.info().items())
                 raw_bytes = response.read(65536)
                 resp_body = raw_bytes.decode("utf-8", errors="replace")
+                live_fetch = True
         except Exception as exc:
             fetch_error = redact_ips_in_text(str(exc))
 
@@ -132,6 +171,9 @@ def execute_web_tech_stack_fingerprinter(
         "technologies_found_count": len(detected_technologies),
         "technologies": detected_technologies,
         "server_banner": redact_ips_in_text(raw_banner) if raw_banner else raw_banner,
+        "live_fetch": live_fetch,
+        "headers_captured": bool(resp_headers),
+        "body_captured": bool(resp_body),
     }
     if fetch_error:
         result["error"] = fetch_error
@@ -157,13 +199,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             url=args.url,
             timeout=args.timeout,
         )
+        if result["status"] != "success":
+            sys.stderr.write(
+                f"Fingerprint FAILED for {result['url']} ({result['status']}): "
+                f"{result.get('error') or 'no page was fetched'}\n"
+            )
+            sys.stderr.write("No technology stack reported: nothing was measured.\n")
+            return 2
         print(f"URL: {result['url'] or 'Direct Payload'} | Server: {result['server_banner']}")
         print(f"Identified Technologies: {result['technologies_found_count']}")
         for tech in result["technologies"]:
             print(f"  - [{tech['type']}] {tech['name']}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Fingerprinter error: {exc}\n")
+        sys.stderr.write(f"Fingerprinter error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

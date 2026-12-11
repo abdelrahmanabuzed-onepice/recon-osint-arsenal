@@ -12,7 +12,11 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Set
 
-from recon_osint.tools._privacy import redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 from recon_osint.tools.http_security_header_auditor import (
     _SafeRedirectHandler,
     _validate_external_target_url,
@@ -26,18 +30,41 @@ _ORIG_URLOPEN = urllib.request.urlopen
 
 def extract_emails_from_text(text: str, filter_domain: Optional[str] = None) -> List[str]:
     """Extract and deduplicate valid email addresses matching domain criteria."""
+    if not isinstance(text, str) or not text:
+        return []
+    if filter_domain is not None and (not isinstance(filter_domain, str) or has_control_or_encoded_ctl(filter_domain)):
+        raise ValueError("filter_domain must be a clean domain string without control characters.")
     matches = EMAIL_REGEX.findall(text)
     clean_set: Set[str] = set()
 
-    # Image file extensions and false positives to discard
-    ignored_extensions = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+    # Asset extensions and package version false positives (e.g. react@18.2.0) to discard
+    ignored_extensions = (
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".svg",
+        ".webp",
+        ".avif",
+        ".ico",
+        ".woff",
+        ".woff2",
+        ".css",
+        ".js",
+        ".map",
+    )
 
+    norm_filter = filter_domain.strip().rstrip(".").lower() if filter_domain is not None else ""
     for raw in matches:
         clean = raw.strip().lower().rstrip(".")
         if any(clean.endswith(ext) for ext in ignored_extensions):
             continue
-        if filter_domain:
-            if clean.endswith(f"@{filter_domain.lower()}") or clean.endswith(f".{filter_domain.lower()}"):
+        domain_part = clean.rsplit("@", 1)[-1]
+        tld = domain_part.rsplit(".", 1)[-1] if "." in domain_part else ""
+        if len(tld) < 2 or (not tld.isalpha() and not (tld.startswith("xn--") and len(tld) > 4)):
+            continue
+        if norm_filter:
+            if clean.endswith(f"@{norm_filter}") or clean.endswith(f".{norm_filter}"):
                 clean_set.add(clean)
         else:
             clean_set.add(clean)
@@ -54,10 +81,30 @@ def execute_email_osint_harvester(
     allow_internal: bool = False,
 ) -> Dict[str, Any]:
     """Harvest email addresses from targeted web endpoints (SSRF-guarded) or supplied markup."""
-    content_text = raw_html or ""
-    safe_url = redact_ips_in_text(url.strip()) if url else None
+    content_text = raw_html if isinstance(raw_html, str) else ""
+    safe_url = redact_ips_in_text(url.strip()) if isinstance(url, str) and url else None
 
-    if url and not raw_html:
+    if url is not None and not raw_html:
+        if not isinstance(url, str) or has_control_or_encoded_ctl(url):
+            return {
+                "status": "blocked",
+                "target_domain": target_domain,
+                "url": redact_ips_in_text(url.strip()) if isinstance(url, str) else "[INVALID]",
+                "emails_found_count": 0,
+                "emails": [],
+                "error": "Target URL must not contain control characters (CRLF/tab/NUL).",
+            }
+        try:
+            timeout = validate_positive_timeout(timeout, label="HTTP timeout")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "target_domain": target_domain,
+                "url": safe_url,
+                "emails_found_count": 0,
+                "emails": [],
+                "error": str(exc),
+            }
         raw_input = url.strip()
         target_url = raw_input if "://" in raw_input else f"https://{raw_input}"
         safe_url = redact_ips_in_text(target_url)
@@ -148,6 +195,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Discovered Email Addresses: {result['emails_found_count']}")
         for email in result["emails"]:
             print(f"  - {email}")
+        if result.get("error"):
+            sys.stderr.write(f"[!] Error: {redact_ips_in_text(str(result['error']))}\n")
         return 0 if result["status"] == "success" else 1
     except Exception as exc:
         sys.stderr.write(f"Email harvester error: {redact_ips_in_text(str(exc))}\n")

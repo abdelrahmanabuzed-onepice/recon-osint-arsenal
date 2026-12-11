@@ -13,7 +13,7 @@ from recon_osint.tools._privacy import redact_ips_in_text
 KNOWN_CVE_DATABASE = [
     {
         "service": "OpenSSH",
-        "regex": r"OpenSSH[_-]([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:p[0-9]+)?)",
+        "regex": r"OpenSSH[_\s/-]([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:p[0-9]+)?)",
         "vulnerabilities": [
             {"cve": "CVE-2024-6387", "name": "regreSSHion", "affected": "< 9.8", "severity": "CRITICAL", "score": 8.1},
             {"cve": "CVE-2023-38408", "name": "PKCS#11 Forwarding RCE", "affected": "< 9.3p2", "severity": "CRITICAL", "score": 9.8},
@@ -22,7 +22,7 @@ KNOWN_CVE_DATABASE = [
     },
     {
         "service": "Apache",
-        "regex": r"Apache/([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+        "regex": r"Apache(?:/|\s+)([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
         "vulnerabilities": [
             {"cve": "CVE-2021-41773", "name": "Path Traversal & RCE", "affected": "== 2.4.49", "severity": "CRITICAL", "score": 9.8},
             {"cve": "CVE-2021-42013", "name": "Path Traversal Bypass", "affected": "== 2.4.50", "severity": "CRITICAL", "score": 9.8},
@@ -30,7 +30,7 @@ KNOWN_CVE_DATABASE = [
     },
     {
         "service": "Nginx",
-        "regex": r"nginx/([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+        "regex": r"nginx(?:/|\s+)([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
         "vulnerabilities": [
             {"cve": "CVE-2021-23017", "name": "Resolver 1-byte Memwrite", "affected": "< 1.20.1", "severity": "HIGH", "score": 7.7},
             {"cve": "CVE-2018-16843", "name": "HTTP/2 Memory Leak", "affected": "< 1.15.6", "severity": "MEDIUM", "score": 5.3},
@@ -88,15 +88,26 @@ def execute_cve_service_correlator(
     version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Correlate explicit software banner versions against CVE constraints without version-blind FPs."""
+    if banner is not None and not isinstance(banner, str):
+        raise ValueError("banner must be a string.")
+    if service_name is not None and not isinstance(service_name, str):
+        raise ValueError("service_name must be a string.")
+    if version is not None and not isinstance(version, str):
+        raise ValueError("version must be a string.")
+
     matched_entry: Optional[Dict[str, Any]] = None
     matched_service: Optional[str] = None
     extracted_version: Optional[str] = version.strip() if version and version.strip() else None
+    clean_svc_arg = service_name.strip().lower() if service_name and service_name.strip() else None
 
     target_text = banner or f"{service_name or ''} {version or ''}"
 
     for entry in KNOWN_CVE_DATABASE:
         svc = entry["service"]
-        if service_name and service_name.lower() in svc.lower():
+        if clean_svc_arg and (
+            clean_svc_arg == svc.lower()
+            or (len(clean_svc_arg) >= 3 and clean_svc_arg in svc.lower())
+        ):
             matched_entry = entry
             matched_service = svc
             if not extracted_version:

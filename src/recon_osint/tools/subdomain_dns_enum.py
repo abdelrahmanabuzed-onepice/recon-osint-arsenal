@@ -5,6 +5,12 @@ import socket
 import sys
 from typing import Any, Dict, List, Optional
 
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    redact_ip_address,
+    redact_ips_in_text,
+)
+
 
 def check_wildcard_domain(base_domain: str) -> Optional[str]:
     """Test if domain utilizes wildcard DNS resolution by querying an arbitrary nonce."""
@@ -21,7 +27,7 @@ def resolve_subdomain(sub: str, base_domain: str) -> Optional[Dict[str, Any]]:
     fqdn = f"{sub}.{base_domain}"
     try:
         ip = socket.gethostbyname(fqdn)
-        return {"subdomain": sub, "fqdn": fqdn, "ip": ip}
+        return {"subdomain": sub, "fqdn": fqdn, "ip": redact_ip_address(ip), "_raw_ip": ip}
     except socket.gaierror:
         return None
 
@@ -32,37 +38,79 @@ def execute_subdomain_dns_enum(
     check_wildcard: bool = True,
 ) -> Dict[str, Any]:
     """Enumerate subdomains using wordlist DNS queries."""
-    clean_domain = domain.strip().lower()
+    if not isinstance(domain, str) or has_control_or_encoded_ctl(domain):
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(domain.strip()) if isinstance(domain, str) else "[INVALID]",
+            "wildcard_detected": False,
+            "wildcard_ip": None,
+            "scanned_words_count": 0,
+            "discovered_count": 0,
+            "discovered_subdomains": [],
+            "error": "Invalid or control-character target domain supplied.",
+        }
+    clean_domain = domain.strip().lower().strip(".")
+    if (
+        not clean_domain
+        or any(ch.isspace() for ch in clean_domain)
+        or any(tok in clean_domain for tok in ("@", "/", "\\", "?", "#", ";"))
+    ):
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(clean_domain),
+            "wildcard_detected": False,
+            "wildcard_ip": None,
+            "scanned_words_count": 0,
+            "discovered_count": 0,
+            "discovered_subdomains": [],
+            "error": "Invalid or control-character target domain supplied.",
+        }
+    if wordlist is not None and (isinstance(wordlist, (str, bytes)) or not isinstance(wordlist, (list, tuple, set))):
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(clean_domain),
+            "wildcard_detected": False,
+            "wildcard_ip": None,
+            "scanned_words_count": 0,
+            "discovered_count": 0,
+            "discovered_subdomains": [],
+            "error": "wordlist must be a sequence of subdomain label strings.",
+        }
+
     default_words = [
         "www", "mail", "remote", "blog", "webmail", "server", "ns1", "ns2",
         "smtp", "secure", "vpn", "m", "shop", "ftp", "dev", "api", "test",
     ]
-    candidates = wordlist or default_words
+    candidates = wordlist if wordlist is not None else default_words
 
-    wildcard_ip = None
-    if check_wildcard:
-        wildcard_ip = check_wildcard_domain(clean_domain)
+    raw_wildcard_ip = check_wildcard_domain(clean_domain) if check_wildcard else None
 
     discovered_subdomains: List[Dict[str, Any]] = []
+    seen_subs: set[str] = set()
 
     for word in candidates:
-        sub = word.strip().lower()
-        if not sub:
+        if not isinstance(word, str) or has_control_or_encoded_ctl(word):
             continue
+        sub = word.strip().lower()
+        if (
+            not sub
+            or sub in seen_subs
+            or any(ch.isspace() for ch in sub)
+            or any(tok in sub for tok in ("@", "/", "\\", "?", "#", ";"))
+        ):
+            continue
+        seen_subs.add(sub)
         record = resolve_subdomain(sub, clean_domain)
         if record:
-            if wildcard_ip and record["ip"] == wildcard_ip:
-                # Matches wildcard resolution IP
-                record["wildcard_match"] = True
-            else:
-                record["wildcard_match"] = False
+            raw_ip = record.pop("_raw_ip", record["ip"])
+            record["wildcard_match"] = bool(raw_wildcard_ip and raw_ip == raw_wildcard_ip)
             discovered_subdomains.append(record)
 
     return {
         "status": "success",
-        "domain": clean_domain,
-        "wildcard_detected": bool(wildcard_ip),
-        "wildcard_ip": wildcard_ip,
+        "domain": redact_ips_in_text(clean_domain),
+        "wildcard_detected": bool(raw_wildcard_ip),
+        "wildcard_ip": redact_ip_address(raw_wildcard_ip) if raw_wildcard_ip else None,
         "scanned_words_count": len(candidates),
         "discovered_count": len(discovered_subdomains),
         "discovered_subdomains": discovered_subdomains,
@@ -102,7 +150,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  - {d['fqdn']} -> {d['ip']}{wc_note}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Subdomain enumerator error: {exc}\n")
+        sys.stderr.write(f"Subdomain enumerator error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

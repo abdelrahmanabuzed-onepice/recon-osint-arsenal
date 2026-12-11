@@ -10,11 +10,24 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
-from recon_osint.tools._privacy import is_local_ip, redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    is_local_ip,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 from recon_osint.tools.http_security_header_auditor import _SafeRedirectHandler
 
 _DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
-_INTERNAL_HOSTS = {"localhost", "metadata.google.internal", "metadata.goog", "instance-data"}
+_INTERNAL_HOSTS = {
+    "localhost",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+    "metadata",
+}
 _RESERVED_SUFFIXES = (
     ".local",
     ".localdomain",
@@ -30,21 +43,35 @@ _ORIG_URLOPEN = urllib.request.urlopen
 
 def _classify_rdap_target(raw_query: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Validate and classify RDAP query as ('ip'|'domain', normalized_value, error_reason)."""
-    text = (raw_query or "").strip()
-    low = text.lower()
-    if any(ch in text for ch in ("\r", "\n", "\x00")) or "%0d" in low or "%0a" in low or "%00" in low:
-        return None, None, "Target query must not contain CR/LF/NUL control characters."
+    if raw_query is not None and not isinstance(raw_query, str):
+        return None, None, "Target query must be a non-empty string."
+    raw = raw_query or ""
+    if has_control_or_encoded_ctl(raw):
+        return None, None, "Target query must not contain control characters (CRLF/tab/NUL)."
+    text = raw.strip()
     if not text or any(ch in text for ch in ("/", "\\", "?", "#", "@", " ")):
         return None, None, "Malformed or path-injected RDAP query rejected."
 
+    import socket as _socket
+
     clean = text.strip("[]").rstrip(".")
+    host_no_zone = clean.split("%", 1)[0]
+    addr = None
     try:
-        addr = ipaddress.ip_address(clean.split("%", 1)[0])
-        if is_local_ip(str(addr)):
-            return None, str(addr), f"Local/private/loopback IP '{addr}' blocked from external RDAP lookup."
-        return "ip", str(addr), None
+        addr = ipaddress.ip_address(host_no_zone)
     except ValueError:
-        pass
+        if host_no_zone and all(ch in "0123456789.xXaAbBcCdDeEfF" for ch in host_no_zone):
+            try:
+                addr = ipaddress.IPv4Address(_socket.inet_aton(host_no_zone))
+            except OSError:
+                addr = None
+    if addr is not None:
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None:
+            addr = mapped
+        if is_local_ip(str(addr)) or addr.is_unspecified or addr.is_multicast or str(addr) in ("100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254"):
+            return None, str(addr), f"Local/private/loopback or metadata IP '{redact_ips_in_text(str(addr))}' blocked from external RDAP lookup."
+        return "ip", str(addr), None
 
     domain = clean.lower()
     if domain in _INTERNAL_HOSTS or domain.endswith(_RESERVED_SUFFIXES):
@@ -74,7 +101,7 @@ def query_rdap_endpoint(query_target: str, timeout: float = 5.0) -> Optional[Dic
         else:
             cm = urllib.request.urlopen(req, timeout=timeout)
         with cm as resp:
-            data = json.loads(resp.read(1048576).decode("utf-8"))
+            data = json.loads(resp.read(1048576).decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -85,6 +112,19 @@ def execute_whois_asn_lookup(
     timeout: float = 4.0,
 ) -> Dict[str, Any]:
     """Retrieve ASN and network routing registration details for IP or domain."""
+    try:
+        timeout = validate_positive_timeout(timeout, label="RDAP timeout")
+    except ValueError as exc:
+        safe_q = redact_ips_in_text(query.strip()) if isinstance(query, str) and query.strip() else "[INVALID]"
+        return {
+            "status": "error",
+            "query": safe_q,
+            "handle": "N/A",
+            "network_name": "ERROR",
+            "cidr_range": "N/A",
+            "organization": redact_ips_in_text(str(exc)),
+            "rdap_source": False,
+        }
     kind, clean_target, block_reason = _classify_rdap_target(query)
     if block_reason:
         return {
@@ -147,7 +187,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Network Name: {result['network_name']} ({result['handle']})")
         print(f"Organization: {result['organization']}")
         print(f"CIDR Range: {result['cidr_range']}")
-        return 0
+        return 1 if result.get("status") == "error" else 0
     except Exception as exc:
         sys.stderr.write(f"WHOIS lookup error: {redact_ips_in_text(str(exc))}\n")
         return 1

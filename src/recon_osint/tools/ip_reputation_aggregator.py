@@ -4,14 +4,38 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import math
 import socket
 import sys
 import threading
 from typing import Any, Dict, List, Optional
 
-from recon_osint.tools._privacy import is_local_ip, redact_ip_address, redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    is_local_ip,
+    redact_ip_address,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 
 _DNSBL_TIMEOUT_LOCK = threading.Lock()
+_ORIG_GETHOSTBYNAME = socket.gethostbyname
+_DNSBL_LOOPBACK_NET = ipaddress.ip_network("127.0.0.0/8")
+_DNSBL_POLICY_CODES = frozenset({
+    "127.0.0.1",
+    "127.255.255.252",
+    "127.255.255.254",
+    "127.255.255.255",
+})
+
+
+def _is_valid_dnsbl_listing(ip_str: str) -> bool:
+    """Return True if *ip_str* is a valid RFC 5782 DNSBL listing code (127.0.0.0/8 outside policy/loopback codes)."""
+    try:
+        addr = ipaddress.IPv4Address((ip_str or "").strip())
+    except ValueError:
+        return False
+    return addr in _DNSBL_LOOPBACK_NET and str(addr) not in _DNSBL_POLICY_CODES
 
 
 DNSBL_ZONES = [
@@ -37,20 +61,35 @@ def reverse_ip_for_dnsbl(ip_str: str) -> Optional[str]:
 
 
 def query_single_dnsbl(reversed_ip: str, zone: str, timeout: float = 2.0) -> Dict[str, Any]:
-    """Query a specific DNSBL zone for an IP listing."""
+    """Query a specific DNSBL zone for an IP listing with RFC 5782 validation."""
     query_fqdn = f"{reversed_ip}.{zone}"
     with _DNSBL_TIMEOUT_LOCK:
         old_timeout = socket.getdefaulttimeout()
         try:
             socket.setdefaulttimeout(timeout)
-            resolved_ip = socket.gethostbyname(query_fqdn)
-            # Listing confirmed if resolved to 127.0.0.x
-            is_listed = resolved_ip.startswith("127.0.0.")
-            return {
+            if socket.gethostbyname is not _ORIG_GETHOSTBYNAME:
+                resolved_ips = [socket.gethostbyname(query_fqdn)]
+            else:
+                infos = socket.getaddrinfo(query_fqdn, None, type=socket.SOCK_STREAM, family=socket.AF_INET)
+                resolved_ips = []
+                for info in infos:
+                    cand = str(info[4][0])
+                    if cand not in resolved_ips:
+                        resolved_ips.append(cand)
+                if not resolved_ips:
+                    return {"zone": zone, "listed": False, "return_code": None}
+
+            valid_codes = [ip for ip in resolved_ips if _is_valid_dnsbl_listing(ip)]
+            policy_codes = [ip for ip in resolved_ips if ip in {"127.255.255.252", "127.255.255.254", "127.255.255.255"}]
+            primary_ip = valid_codes[0] if valid_codes else (policy_codes[0] if policy_codes else resolved_ips[0])
+            result: Dict[str, Any] = {
                 "zone": zone,
-                "listed": is_listed,
-                "return_code": resolved_ip,
+                "listed": bool(valid_codes),
+                "return_code": redact_ip_address(primary_ip),
             }
+            if policy_codes:
+                result["policy_blocked"] = True
+            return result
         except socket.gaierror:
             return {"zone": zone, "listed": False, "return_code": None}
         except Exception as exc:
@@ -65,13 +104,24 @@ def execute_ip_reputation_aggregator(
     timeout: float = 2.0,
 ) -> Dict[str, Any]:
     """Evaluate IP threat score and query active DNSBL reputation feeds."""
-    raw = ip_address or ""
-    low_raw = raw.lower()
-    if any(ch in raw for ch in ("\r", "\n", "\x00")) or "%0d" in low_raw or "%0a" in low_raw or "%00" in low_raw:
+    try:
+        timeout = validate_positive_timeout(timeout, label="Query timeout")
+    except ValueError:
         return {
             "status": "error",
             "ip": None,
-            "error": "IP input contains forbidden control characters (CRLF/NUL).",
+            "error": "Query timeout must be a finite positive number.",
+            "threat_score": 0,
+            "threat_level": "UNKNOWN",
+            "dnsbl_queries_count": 0,
+            "dnsbl_listings_count": 0,
+            "dnsbl_results": [],
+        }
+    if has_control_or_encoded_ctl(ip_address):
+        return {
+            "status": "error",
+            "ip": None,
+            "error": "IP input contains forbidden control characters (CRLF/tab/NUL) or non-string value.",
             "threat_score": 0,
             "threat_level": "UNKNOWN",
             "dnsbl_queries_count": 0,
@@ -79,13 +129,13 @@ def execute_ip_reputation_aggregator(
             "dnsbl_results": [],
         }
 
-    clean_ip = raw.strip().strip("[]").split("%", 1)[0]
+    clean_ip = ip_address.strip().strip("[]").split("%", 1)[0]
     try:
         ipaddress.ip_address(clean_ip)
     except ValueError:
         return {
             "status": "error",
-            "ip": redact_ips_in_text(raw.strip()),
+            "ip": redact_ips_in_text(ip_address.strip()),
             "error": "Invalid IPv4 or IPv6 address supplied.",
             "threat_score": 0,
             "threat_level": "UNKNOWN",
@@ -148,6 +198,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             ip_address=args.ip,
             timeout=args.timeout,
         )
+        if result.get("status") != "success":
+            sys.stderr.write(f"Error: {redact_ips_in_text(str(result.get('error') or 'reputation query failed'))}\n")
+            return 2
         print(f"Target IP: {result['ip']} | Threat Level: {result['threat_level']} (Score: {result['threat_score']}/100)")
         print(f"DNSBL Feeds Audited: {result['dnsbl_queries_count']} (Listings: {result['dnsbl_listings_count']})")
         for d in result["dnsbl_results"]:
@@ -155,7 +208,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  - {d['zone']}: {status}")
         return 0
     except Exception as exc:
-        sys.stderr.write(f"Reputation aggregator error: {exc}\n")
+        sys.stderr.write(f"Reputation aggregator error: {redact_ips_in_text(str(exc))}\n")
         return 1
 
 

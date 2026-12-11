@@ -8,14 +8,22 @@ import struct
 import sys
 from typing import Any, Dict, List, Optional
 
-from recon_osint.tools._privacy import redact_ip_address, redact_ips_in_text
+from recon_osint.tools._privacy import (
+    has_control_or_encoded_ctl,
+    redact_ip_address,
+    redact_ips_in_text,
+    validate_positive_timeout,
+)
 from recon_osint.tools.http_security_header_auditor import _is_unconditionally_blocked_ip
 
 
 def build_dns_axfr_query(domain: str) -> bytes:
     """Construct standard RFC 1035 AXFR query packet (QTYPE=252, QCLASS=1) with 2-byte TCP length prefix."""
-    clean = (domain or "").strip().strip(".")
-    if not clean or any(ch in clean for ch in ("\r", "\n", "\x00")) or len(clean) > 253:
+    raw = domain or ""
+    if has_control_or_encoded_ctl(raw):
+        raise ValueError("Invalid domain name supplied for DNS AXFR query.")
+    clean = raw.strip().strip(".")
+    if not clean or len(clean) > 253:
         raise ValueError("Invalid domain name supplied for DNS AXFR query.")
 
     tx_id = 0x1337
@@ -63,13 +71,14 @@ def _recv_exact(sock: socket.socket, length: int) -> bytes:
 
 def test_axfr_transfer(nameserver_ip: str, domain: str, timeout: float = 3.0) -> Dict[str, Any]:
     """Test TCP port 53 on nameserver for AXFR response safely."""
+    timeout = validate_positive_timeout(timeout, label="Socket timeout")
     safe_ns = redact_ip_address(nameserver_ip)
-    if _is_unconditionally_blocked_ip(nameserver_ip):
+    if not isinstance(nameserver_ip, str) or has_control_or_encoded_ctl(nameserver_ip) or _is_unconditionally_blocked_ip(nameserver_ip):
         return {
             "nameserver": safe_ns,
             "vulnerable": False,
             "records_received": 0,
-            "error": "Blocked cloud metadata or unspecified IP target.",
+            "error": "Blocked cloud metadata, control-char, or unspecified IP target.",
         }
 
     axfr_packet = build_dns_axfr_query(domain)
@@ -122,8 +131,30 @@ def execute_dns_zone_transfer_checker(
     timeout: float = 3.0,
 ) -> Dict[str, Any]:
     """Audit authoritative nameservers for DNS AXFR zone transfer vulnerabilities."""
-    clean_domain = (domain or "").strip().lower()
-    if any(ch in clean_domain for ch in ("\r", "\n", "\x00")) or not clean_domain.strip("."):
+    if not isinstance(domain, str):
+        return {
+            "status": "error",
+            "domain": "[INVALID]",
+            "nameservers_tested_count": 0,
+            "vulnerable_count": 0,
+            "axfr_open": False,
+            "results": [],
+            "error": "Invalid or non-string target domain supplied.",
+        }
+    clean_domain = domain.strip().lower()
+    try:
+        timeout = validate_positive_timeout(timeout, label="Socket timeout")
+    except ValueError:
+        return {
+            "status": "error",
+            "domain": redact_ips_in_text(clean_domain),
+            "nameservers_tested_count": 0,
+            "vulnerable_count": 0,
+            "axfr_open": False,
+            "results": [],
+            "error": "Socket timeout must be a finite positive number.",
+        }
+    if has_control_or_encoded_ctl(domain) or not clean_domain.strip("."):
         return {
             "status": "error",
             "domain": redact_ips_in_text(clean_domain),
@@ -147,14 +178,74 @@ def execute_dns_zone_transfer_checker(
             "error": redact_ips_in_text(str(exc)),
         }
 
+    if nameservers is not None and (
+        isinstance(nameservers, (str, bytes)) or not isinstance(nameservers, (list, tuple, set))
+    ):
+        return {
+            "status": "error",
+            "domain": clean_domain,
+            "nameservers_tested_count": 0,
+            "vulnerable_count": 0,
+            "axfr_open": False,
+            "results": [],
+            "error": "nameservers must be a sequence of hostname or IP strings.",
+        }
+
     target_ns = nameservers or ["8.8.8.8", "1.1.1.1"]
 
     ns_results: List[Dict[str, Any]] = []
     vulnerable_count = 0
 
     for ns in target_ns:
-        ns_ip = _resolve_nameserver_ip(ns)
-        res = test_axfr_transfer(ns_ip, clean_domain, timeout=timeout)
+        if not isinstance(ns, str) or has_control_or_encoded_ctl(ns) or any(tok in ns for tok in ("@", "/", "\\", "?", "#", ";")):
+            ns_results.append({
+                "nameserver": "[INVALID]",
+                "nameserver_host": redact_ips_in_text(ns.strip()) if isinstance(ns, str) else "[INVALID]",
+                "vulnerable": False,
+                "records_received": 0,
+                "error": "Nameserver contains forbidden control characters or invalid delimiters.",
+            })
+            continue
+        norm_ns = ns.strip().strip("[]").lower().rstrip(".")
+        if norm_ns in {"metadata.google.internal", "metadata.goog", "metadata.azure.internal", "metadata.tencentyun.com", "instance-data", "metadata"} or norm_ns.endswith((".local", ".internal", ".onion", ".localdomain", ".home.arpa", ".lan", ".arpa")):
+            ns_results.append({
+                "nameserver": "[BLOCKED]",
+                "nameserver_host": redact_ips_in_text(ns.strip()),
+                "vulnerable": False,
+                "records_received": 0,
+                "error": "Blocked cloud metadata or restricted nameserver host.",
+            })
+            continue
+        blocked_addr: Optional[str] = None
+        if _is_unconditionally_blocked_ip(norm_ns):
+            blocked_addr = norm_ns
+        else:
+            try:
+                for info in socket.getaddrinfo(norm_ns, 53, type=socket.SOCK_STREAM):
+                    cand_ip = str(info[4][0])
+                    if _is_unconditionally_blocked_ip(cand_ip):
+                        blocked_addr = cand_ip
+                        break
+            except OSError:
+                pass
+        if blocked_addr is not None:
+            res = {
+                "nameserver": redact_ip_address(blocked_addr),
+                "vulnerable": False,
+                "records_received": 0,
+                "error": "Blocked cloud metadata or unspecified IP target.",
+            }
+        else:
+            ns_ip = _resolve_nameserver_ip(ns)
+            if _is_unconditionally_blocked_ip(ns_ip):
+                res = {
+                    "nameserver": redact_ip_address(ns_ip),
+                    "vulnerable": False,
+                    "records_received": 0,
+                    "error": "Blocked cloud metadata or unspecified IP target.",
+                }
+            else:
+                res = test_axfr_transfer(ns_ip, clean_domain, timeout=timeout)
         res["nameserver_host"] = redact_ips_in_text(str(ns))
         if res["vulnerable"]:
             vulnerable_count += 1

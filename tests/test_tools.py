@@ -636,3 +636,725 @@ def test_cycle_236_privacy_email_ssrf_honest_failure_dns_axfr_and_cve_extraction
     assert any(v["cve"] == "CVE-2020-28018" for v in exim_res["vulnerabilities"])
 
 
+def test_cycle258_alt_ipv4_ssrf_malformed_port_brace_privacy_and_timeout_guards(capsys):
+    from recon_osint.tools._privacy import redact_ips_in_text
+    from recon_osint.tools.dns_zone_transfer_checker import test_axfr_transfer
+    from recon_osint.tools.ip_reputation_aggregator import main as rep_main
+
+    # 1. Privacy boundaries: JSON braces, brackets, short dotted SG. suffix
+    raw = r"{Authorization: Bearer tok99} sg=SG.Abcdef123456.part [C:\Users\abdelrahman] [/home/abdelrahman]"
+    once = redact_ips_in_text(raw)
+    assert redact_ips_in_text(once) == once
+    assert "{Authorization: Bearer [REDACTED]}" in once
+    assert "SG.Abcdef123456.part" not in once
+    assert r"[C:\Users\[REDACTED-USER]]" in once
+    assert "[/home/[REDACTED-USER]]" in once
+
+    # 2. Hex/dword/octal IMDS & loopback SSRF notations blocked offline + malformed URL port handled cleanly
+    for bad_url in (
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://2852039166/latest/meta-data/",
+        "http://0251.0376.0251.0376/latest/meta-data/",
+        "https://203.0.113.5:99999/test",
+    ):
+        assert execute_http_security_header_auditor(url=bad_url, allow_internal=True)["status"] == "blocked"
+        assert execute_email_osint_harvester(url=bad_url, allow_internal=True)["status"] == "blocked"
+    assert execute_http_security_header_auditor(url="http://2130706433/", allow_internal=False)["status"] == "blocked"
+
+    for alt_scan in ("0xa9fea9fe", "2852039166", "0251.0376.0251.0376", "224.0.0.1"):
+        assert execute_port_vulnerability_scanner(target_host=alt_scan, ports=[80])["status"] == "blocked"
+    assert test_axfr_transfer("0xa9fea9fe", "example.com")["error"]
+
+    # 3. Non-finite timeout validation across AXFR and IP reputation CLI
+    assert execute_dns_zone_transfer_checker("example.com", timeout=float("nan"))["status"] == "error"
+    assert rep_main(["--ip", "999.999.999.999"]) == 2
+    assert "Invalid" in capsys.readouterr().err
+    assert execute_ip_reputation_aggregator("8.8.8.8", timeout=float("inf"))["status"] == "error"
+
+
+def test_cycle285_tls_alt_ipv4_timeout_port_scanner_http_whitespace_and_json_privacy():
+    import json
+    from recon_osint.tools._privacy import redact_ips_in_text
+
+    # 1. Privacy JSON, paren, whitespace user-path & 10-char/short SG. token precision
+    raw_json = (
+        r'{"win":"C:\\Users\\abdelrahman","nix":"/home/abdelrahman",'
+        r'"pub":"C:/Users/Public","brew":"/home/linuxbrew","note":"SG.Abcdef123456."}'
+    )
+    parsed = json.loads(redact_ips_in_text(raw_json))
+    assert parsed["win"] == r"C:\Users\[REDACTED-USER]"
+    assert parsed["nix"] == "/home/[REDACTED-USER]"
+    assert parsed["pub"] == "C:/Users/Public"
+    assert parsed["brew"] == "/home/linuxbrew"
+    assert parsed["note"] == "[REDACTED]."
+
+    delimited = r"(token=parenSec) (C:\Users\abdelrahman) (/home/abdelrahman) sg=SG.abc1234567.xyz1234567890"
+    once = redact_ips_in_text(delimited)
+    assert "(token=[REDACTED])" in once
+    assert r"(C:\Users\[REDACTED-USER])" in once
+    assert "(/home/[REDACTED-USER])" in once
+    assert redact_ips_in_text(once) == once
+
+    # 2. TLS auditor blocks alt-IPv4 IMDS/unspecified/multicast, whitespace host, invalid port, and non-finite/bool timeouts
+    for bad_tls_host in ("0xa9fea9fe", "2852039166", "0251.0376.0251.0376", "224.0.0.1", "0.0.0.0", "bad host.example", "box.onion"):
+        with pytest.raises(ValueError):
+            execute_tls_cert_transparency_auditor(hostname=bad_tls_host)
+    for bad_port in (0, 70000, True):
+        with pytest.raises(ValueError):
+            execute_tls_cert_transparency_auditor(hostname="example.com", port=bad_port)  # type: ignore[arg-type]
+    for bad_timeout in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            execute_tls_cert_transparency_auditor(hostname="example.com", timeout=bad_timeout)  # type: ignore[arg-type]
+
+    # 3. Port scanner, HTTP header auditor & IP reputation reject bool/NaN timeout, internal whitespace, and .lan
+    assert execute_port_vulnerability_scanner("127.0.0.1", timeout=float("nan"))["status"] == "error"
+    assert execute_port_vulnerability_scanner("127.0.0.1 bad")["status"] == "blocked"
+    assert execute_port_vulnerability_scanner("host.lan")["status"] == "blocked"
+    assert execute_http_security_header_auditor("https://bad host.example/")["status"] == "blocked"
+    assert execute_http_security_header_auditor("https://host.lan/")["status"] == "blocked"
+    assert execute_http_security_header_auditor("https://example.com", timeout=True)["status"] == "error"  # type: ignore[arg-type]
+    assert execute_ip_reputation_aggregator("8.8.8.8", timeout=True)["status"] == "error"  # type: ignore[arg-type]
+
+
+def test_cycle313_privacy_0_8_query_at_ctl_tab_timeouts_subdomain_ip_and_dns_ssrf(monkeypatch, capsys):
+    """Verify Cycle #313 0.0.0.0/8, ?email=@ boundary, pre-strip %09/tab/control checks, subdomain IP redaction, and timeouts."""
+    import socket
+    from recon_osint.tools import (
+        dns_zone_transfer_checker as axfr_mod,
+        email_osint_harvester as email_mod,
+        http_security_header_auditor as hdr_mod,
+        port_vulnerability_scanner as port_mod,
+        subdomain_dns_enum as sub_mod,
+        tls_cert_transparency_auditor as tls_mod,
+        web_tech_stack_fingerprinter as fp_mod,
+        whois_asn_lookup as whois_mod,
+    )
+    from recon_osint.tools._privacy import is_local_ip, redact_ip_address, redact_ips_in_text
+
+    # 1. 0.0.0.0/8 allowlist + _USERINFO_RE does not over-redact query params (?email=alice@corp.test)
+    assert is_local_ip("0.1.2.3") is True
+    assert redact_ip_address("0.1.2.3") == "0.1.2.3"
+    query_url = "https://portal.example.org/reset?email=alice@corp.test#frag=bob@sec.test"
+    assert redact_ips_in_text(query_url) == query_url
+    cred_url = redact_ips_in_text("https://alice:pw99@203.0.113.4/path")
+    assert cred_url == "https://[REDACTED]@[REDACTED-IP]/path"
+    assert redact_ips_in_text(cred_url) == cred_url
+
+    # 2. Pre-strip tab/%09/control-char rejection + bool/NaN timeouts on email, web fingerprint, whois, axfr, header, port, tls
+    for bad_url in ("https://example.com\t", "https://example.com/%09", "\nhttps://example.com"):
+        assert hdr_mod.execute_http_security_header_auditor(url=bad_url)["status"] == "blocked"
+        assert email_mod.execute_email_osint_harvester(url=bad_url)["status"] == "blocked"
+        assert fp_mod.execute_web_tech_stack_fingerprinter(url=bad_url)["status"] == "blocked"
+
+    for bad_timeout in (True, float("nan"), -1.0):
+        assert email_mod.execute_email_osint_harvester(url="https://example.com", timeout=bad_timeout)["status"] == "error"  # type: ignore[arg-type]
+        assert fp_mod.execute_web_tech_stack_fingerprinter(url="https://example.com", timeout=bad_timeout)["status"] == "error"  # type: ignore[arg-type]
+        assert whois_mod.execute_whois_asn_lookup(query="8.8.8.8", timeout=bad_timeout)["status"] == "error"  # type: ignore[arg-type]
+        assert axfr_mod.execute_dns_zone_transfer_checker(domain="example.com", timeout=bad_timeout)["status"] == "error"  # type: ignore[arg-type]
+
+    assert whois_mod.execute_whois_asn_lookup(query="example.com%09")["status"] == "blocked"
+    assert port_mod.execute_port_vulnerability_scanner(target_host="example.com", max_threads=True)["status"] == "error"  # type: ignore[arg-type]
+    assert port_mod.execute_port_vulnerability_scanner(target_host="example.com%09")["status"] == "blocked"
+    assert execute_ip_reputation_aggregator(ip_address="8.8.8.8%09", check_dnsbl=False)["status"] == "error"
+    assert axfr_mod.execute_dns_zone_transfer_checker(domain="example.com\t")["status"] == "error"
+    bad_ns = axfr_mod.execute_dns_zone_transfer_checker(domain="example.com", nameservers=["8.8.8.8\t"])
+    assert bad_ns["results"][0]["error"]
+    with pytest.raises(ValueError):
+        tls_mod.execute_tls_cert_transparency_auditor(hostname="example.com%09")
+
+    # 3. Subdomain enumerator redacts public IPs while computing raw wildcard_match accurately + CLI stderr sanitization
+    def _fake_gethostbyname(fqdn: str) -> str:
+        if "nonce" in fqdn:
+            return "203.0.113.10"
+        if fqdn.startswith("www."):
+            return "203.0.113.20"
+        if fqdn.startswith("wc."):
+            return "203.0.113.10"
+        raise socket.gaierror("NXDOMAIN")
+
+    monkeypatch.setattr(socket, "gethostbyname", _fake_gethostbyname)
+    sub_res = sub_mod.execute_subdomain_dns_enum(domain="example.org", wordlist=["www", "wc"], check_wildcard=True)
+    assert sub_res["status"] == "success"
+    assert sub_res["wildcard_ip"] == "[REDACTED-IP]"
+    by_sub = {r["subdomain"]: r for r in sub_res["discovered_subdomains"]}
+    assert by_sub["www"]["ip"] == "[REDACTED-IP]" and by_sub["www"]["wildcard_match"] is False
+    assert by_sub["wc"]["ip"] == "[REDACTED-IP]" and by_sub["wc"]["wildcard_match"] is True
+    assert "203.0.113." not in str(sub_res)
+    assert sub_mod.execute_subdomain_dns_enum(domain="bad\x00.example.org")["status"] == "error"
+
+    # 4. Multi-record DNS resolution IMDS SSRF guard on port scanner & TLS auditor
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))],
+    )
+    monkeypatch.setattr(socket, "gethostbyname", lambda _h: "93.184.216.34")
+    assert port_mod.execute_port_vulnerability_scanner(target_host="dualstack.example.org", ports=[80])["status"] == "blocked"
+    with pytest.raises(ValueError, match="blocked"):
+        tls_mod.execute_tls_cert_transparency_auditor(hostname="dualstack.example.org")
+    monkeypatch.undo()
+
+    # 5. CLI stderr redacts leaked public IPs on header/fingerprinter errors
+    monkeypatch.setattr(
+        hdr_mod,
+        "execute_http_security_header_auditor",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("upstream 203.0.113.99 boom")),
+    )
+    assert hdr_mod.main(["--url", "https://example.com"]) == 1
+    assert "203.0.113.99" not in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        fp_mod,
+        "execute_web_tech_stack_fingerprinter",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("upstream 203.0.113.98 boom")),
+    )
+    assert fp_mod.main(["--url", "https://example.com"]) == 1
+    assert "203.0.113.98" not in capsys.readouterr().err
+
+
+def test_cycle333_privacy_non_str_precheck_header_dnsbl_redaction_cve_precision_and_ssrf_delims(monkeypatch):
+    """Verify Cycle #333 extended KV privacy, non-str crash immunity across all OSINT tools, HTTP/DNSBL IP scrubbing, CVE short-name guard, and delimiter blocks."""
+    import socket
+    from recon_osint.tools import (
+        cve_service_correlator as cve_mod,
+        dns_zone_transfer_checker as axfr_mod,
+        email_osint_harvester as email_mod,
+        http_security_header_auditor as hdr_mod,
+        ip_reputation_aggregator as rep_mod,
+        port_vulnerability_scanner as port_mod,
+        subdomain_dns_enum as sub_mod,
+        tls_cert_transparency_auditor as tls_mod,
+        web_tech_stack_fingerprinter as fp_mod,
+        whois_asn_lookup as whois_mod,
+    )
+    from recon_osint.tools._privacy import redact_ip_address, redact_ips_in_text
+
+    # 1. Extended secrets & non-str IP helper
+    raw_kv = "x_auth_token=tok_ro99 db_password=db_ro88 proxy_pass=px_ro77 smtp_password=sm_ro66"
+    scrubbed = redact_ips_in_text(raw_kv)
+    assert redact_ips_in_text(scrubbed) == scrubbed
+    for secret in ("tok_ro99", "db_ro88", "px_ro77", "sm_ro66"):
+        assert secret not in scrubbed
+    assert redact_ip_address(123) == "[REDACTED-IP]"  # type: ignore[arg-type]
+
+    # 2. Non-str crash guards before .strip()/regex across OSINT entrypoints
+    assert email_mod.execute_email_osint_harvester(url=123)["status"] == "blocked"  # type: ignore[arg-type]
+    assert fp_mod.execute_web_tech_stack_fingerprinter(url=123)["status"] == "blocked"  # type: ignore[arg-type]
+    assert whois_mod.execute_whois_asn_lookup(query=123, timeout=True)["status"] == "error"  # type: ignore[arg-type]
+    assert port_mod.execute_port_vulnerability_scanner(target_host=123)["status"] == "blocked"  # type: ignore[arg-type]
+    assert sub_mod.execute_subdomain_dns_enum(domain=123)["status"] == "error"  # type: ignore[arg-type]
+    assert axfr_mod.execute_dns_zone_transfer_checker(domain=123)["status"] == "error"  # type: ignore[arg-type]
+    assert rep_mod.execute_ip_reputation_aggregator(ip_address=123, check_dnsbl=False)["status"] == "error"  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        tls_mod.execute_tls_cert_transparency_auditor(hostname=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        cve_mod.execute_cve_service_correlator(banner=123)  # type: ignore[arg-type]
+
+    # 3. HTTP security header auditor redacts public IPs in present_headers values
+    hdr_res = hdr_mod.execute_http_security_header_auditor(
+        custom_headers={"Content-Security-Policy": "default-src https://203.0.113.15"}
+    )
+    assert "203.0.113.15" not in str(hdr_res["present_headers"])
+    assert "[REDACTED-IP]" in hdr_res["present_headers"][0]["value"]
+
+    # 4. Rogue DNSBL A-record returning non-local public IP masks return_code
+    monkeypatch.setattr(socket, "gethostbyname", lambda _q: "203.0.113.44")
+    dnsbl_hit = rep_mod.query_single_dnsbl("1.2.0.192", "zen.spamhaus.org", timeout=0.5)
+    assert dnsbl_hit["return_code"] == "[REDACTED-IP]"
+    monkeypatch.undo()
+
+    # 5. CVE correlator refuses single-char false match ("s" != "OpenSSH") while accepting "ssh"
+    no_fp = cve_mod.execute_cve_service_correlator(service_name="s", version="1.0")
+    assert no_fp["matched_service"] == "Unknown"
+    ssh_ok = cve_mod.execute_cve_service_correlator(service_name="ssh", version="8.0")
+    assert ssh_ok["matched_service"] == "OpenSSH"
+
+    # 6. Delimiter smuggling rejected across port scanner, subdomain enum, AXFR NS, and TLS auditor
+    assert port_mod.execute_port_vulnerability_scanner(target_host="127.0.0.1/latest")["status"] == "blocked"
+    assert sub_mod.execute_subdomain_dns_enum(domain="example.com;whoami")["status"] == "error"
+    ns_bad = axfr_mod.execute_dns_zone_transfer_checker(domain="example.com", nameservers=["metadata.google.internal", "1.1.1.1/bad"])
+    assert all(r["error"] for r in ns_bad["results"])
+    with pytest.raises(ValueError):
+        tls_mod.execute_tls_cert_transparency_auditor(hostname="example.com/evil")
+
+
+def test_cycle_328_privacy_ssrf_and_cli_hardening() -> None:
+    """Verify nonnumeric-port credential scrubbing, alt-IP/localhost SSRF guards, and CLI errors."""
+    import contextlib
+    import io
+    from recon_osint.tools import (
+        _privacy,
+        email_osint_harvester,
+        http_security_header_auditor,
+        whois_asn_lookup,
+    )
+
+    # 1. Privacy scrubbing for http.client nonnumeric-port leaks, X-Auth/CSRF tokens, and non-str inputs
+    leaked = (
+        "InvalidURL: nonnumeric port: 'alice:s3cr3t@93.184.216.34' | "
+        "X-Auth-Token: tok_abc123XYZ | X-CSRF-Token: csrf987ZYX | session_token=sess_val1"
+    )
+    scrubbed = _privacy.redact_ips_in_text(leaked)
+    assert "alice:s3cr3t" not in scrubbed
+    assert "tok_abc123XYZ" not in scrubbed
+    assert "csrf987ZYX" not in scrubbed
+    assert "sess_val1" not in scrubbed
+    assert "93.184.216.34" not in scrubbed
+    assert "[REDACTED]@" in scrubbed
+    assert _privacy.redact_ips_in_text(None) == ""  # type: ignore[arg-type]
+    assert _privacy.is_local_ip(None) is False  # type: ignore[arg-type]
+
+    # 2. HTTP header auditor SSRF guard blocks .localhost, non-str URLs, and normalizes header keys
+    assert "localhost" in (
+        http_security_header_auditor._validate_external_target_url("http://app.localhost/admin") or ""
+    ).lower()
+    assert http_security_header_auditor._validate_external_target_url("   ") is not None
+    assert http_security_header_auditor._validate_external_target_url(123) is not None  # type: ignore[arg-type]
+    audited = http_security_header_auditor.audit_headers_dictionary({"  X-Frame-Options ": "DENY"})
+    assert any(h["header"] == "X-Frame-Options" for h in audited["present_headers"])
+
+    # 3. WHOIS/ASN lookup blocks alt-encoded local/unspecified/IMDS IPs and returns CLI exit 1 on errors
+    for alt_ip in ("127.1", "2130706433", "0x7f000001", "2852039166", "0.0.0.0"):
+        blocked = whois_asn_lookup.execute_whois_asn_lookup(query=alt_ip, timeout=1.0)
+        assert blocked["status"] == "blocked", f"Expected blocked for {alt_ip}, got {blocked}"
+    err_whois = whois_asn_lookup.execute_whois_asn_lookup(query="8.8.8.8", timeout=-1.0)
+    assert err_whois["status"] == "error"
+    assert whois_asn_lookup.main(["--query", "8.8.8.8", "--timeout", "-1"]) == 1
+
+    # 4. Email harvester CLI prints errors to stderr when returning exit code 1
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+        rc = email_osint_harvester.main(["--url", "http://127.0.0.1:8080/contact"])
+    assert rc == 1
+    assert "[!] Error:" in stderr_buf.getvalue()
+
+
+def test_cycle_388_imds_local_xsrf_and_zone_ipv6_across_recon_tools() -> None:
+    """Verify Azure/Oracle/Tencent IMDS + .local blocks across all 5 recon SSRF gates and %zone/XSRF redaction."""
+    import pytest
+    from recon_osint.tools import (
+        _privacy,
+        dns_zone_transfer_checker,
+        http_security_header_auditor,
+        port_vulnerability_scanner,
+        tls_cert_transparency_auditor,
+        whois_asn_lookup,
+    )
+
+    sample = "v6=[2001:db8::1%eth0] bare=2001:db8::2%wlan0 lan=[fe80::1%eth0] X-XSRF-Token: xsrfVal1 csrftoken=csrfTok2 x_xsrf_token=xKv3"
+    once = _privacy.redact_ips_in_text(sample)
+    assert once == _privacy.redact_ips_in_text(once)
+    assert "[[REDACTED-IP]" not in once
+    assert "v6=[REDACTED-IP]" in once
+    assert "bare=[REDACTED-IP]" in once
+    assert "lan=[fe80::1%eth0]" in once
+    for leak in ("2001:db8::1", "2001:db8::2", "xsrfVal1", "csrfTok2", "xKv3"):
+        assert leak not in once
+
+    for imds in ("168.63.129.16", "192.0.0.192", "metadata.azure.internal", "metadata.tencentyun.com", "nas.local"):
+        assert http_security_header_auditor._validate_external_target_url(f"http://{imds}/") is not None
+        assert port_vulnerability_scanner.execute_port_vulnerability_scanner(target_host=imds, ports=[80])["status"] == "blocked"
+        with pytest.raises(ValueError, match="Refusing"):
+            tls_cert_transparency_auditor.execute_tls_cert_transparency_auditor(hostname=imds, port=443)
+        assert whois_asn_lookup.execute_whois_asn_lookup(query=imds)["status"] == "blocked"
+        axfr_res = dns_zone_transfer_checker.execute_dns_zone_transfer_checker(domain="example.com", nameservers=[imds])
+        assert axfr_res["results"][0]["error"] is not None
+
+
+def test_cycle_412_apikey_axfr_all_ips_email_domain_norm_cve_banners_and_port_dedup(monkeypatch) -> None:
+    """Verify ApiKey/Api-Key redaction, AXFR sequence+dual-stack SSRF guards, email domain trailing-dot/whitespace norm, OpenSSH/Apache space banners, and port type+dedup."""
+    import socket as _sock
+    from recon_osint.tools import (
+        _privacy,
+        cve_service_correlator,
+        dns_zone_transfer_checker,
+        email_osint_harvester,
+        port_vulnerability_scanner,
+    )
+
+    # 1. ApiKey / Api-Key scrubbing + idempotence + --api-key separation
+    sample = (
+        "Authorization: ApiKey Secret~Key_987654 "
+        "Proxy-Authorization: Api-Key Proxy~Secret_1234 "
+        "standalone ApiKey standAlone~Key12345 "
+        "--api-key cliSecret99"
+    )
+    once = _privacy.redact_ips_in_text(sample)
+    assert once == _privacy.redact_ips_in_text(once)
+    for leak in ("Secret~Key_987654", "Proxy~Secret_1234", "standAlone~Key12345", "cliSecret99"):
+        assert leak not in once
+
+    # 2. DNS AXFR rejects scalar str nameservers, .localdomain, and dual-stack IMDS secondary IP
+    bad_ns = dns_zone_transfer_checker.execute_dns_zone_transfer_checker(domain="example.com", nameservers="8.8.8.8")  # type: ignore[arg-type]
+    assert bad_ns["status"] == "error"
+    loc_ns = dns_zone_transfer_checker.execute_dns_zone_transfer_checker(domain="example.com", nameservers=["ns.localdomain"])
+    assert loc_ns["results"][0]["nameserver"] == "[BLOCKED]"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dns_zone_transfer_checker.socket,
+            "getaddrinfo",
+            lambda *_a, **_k: [
+                (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("93.184.216.34", 53)),
+                (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("169.254.169.254", 53)),
+            ],
+        )
+        dual_res = dns_zone_transfer_checker.execute_dns_zone_transfer_checker(domain="example.com", nameservers=["dual.example.net"])
+        assert "Blocked cloud metadata" in (dual_res["results"][0]["error"] or "")
+
+    # 3. Email harvester filter_domain normalizes whitespace/trailing dots/case
+    extracted = email_osint_harvester.extract_emails_from_text("Contact: Alice@Example.COM and bob@other.org", filter_domain=" Example.COM. ")
+    assert extracted == ["alice@example.com"]
+
+    # 4. CVE correlator recognizes space/slash banners cleanly
+    ssh_res = cve_service_correlator.execute_cve_service_correlator(banner="OpenSSH 9.2p1 Debian-2")
+    assert ssh_res["matched_service"] == "OpenSSH"
+    assert ssh_res["extracted_version"] == "9.2p1"
+    assert ssh_res["vulnerabilities_matched_count"] >= 1
+    apa_res = cve_service_correlator.execute_cve_service_correlator(banner="Apache 2.4.49 (Unix)")
+    assert apa_res["matched_service"] == "Apache"
+    assert any(v["cve"] == "CVE-2021-41773" for v in apa_res["vulnerabilities"])
+
+    # 5. Port scanner rejects scalar int/str ports and deduplicates duplicate port entries
+    assert port_vulnerability_scanner.execute_port_vulnerability_scanner(target_host="127.0.0.1", ports="80")["status"] == "error"  # type: ignore[arg-type]
+    with monkeypatch.context() as mp:
+        mp.setattr(port_vulnerability_scanner, "scan_single_port", lambda h, p, timeout=1.0: {"port": p, "service": "HTTP", "open": True, "latency_ms": 1.0, "banner": None})
+        dedup_res = port_vulnerability_scanner.execute_port_vulnerability_scanner(target_host="127.0.0.1", ports=[80, 80, 443])
+        assert dedup_res["total_ports_scanned"] == 2
+        assert dedup_res["open_ports_count"] == 2
+
+
+def test_cycle_436_cli_flags_cross_origin_redirect_port_ssrf_subdomain_seq_and_nginx(monkeypatch) -> None:
+    """Verify hyphenated prose preservation, single/double CLI flag redaction, cross-origin auth header stripping, direct scan_single_port SSRF guard, scalar/dedup subdomain wordlist checks, and space-delimited Nginx banner correlation."""
+    import urllib.request
+    from recon_osint.tools import (
+        _privacy,
+        cve_service_correlator,
+        http_security_header_auditor,
+        port_vulnerability_scanner,
+        subdomain_dns_enum,
+    )
+
+    sample = (
+        "prose: non-bearer header, non-basic item, non-token value, non-api-key header, non-secret value | "
+        "-api-key cliTok1 -token=cliTok2 --secret cliTok3 token=ApiKey Secret~Auth99"
+    )
+    once = _privacy.redact_ips_in_text(sample)
+    assert once == _privacy.redact_ips_in_text(once)
+    for kept in ("non-bearer header", "non-basic item", "non-token value", "non-api-key header", "non-secret value", "token=ApiKey [REDACTED]"):
+        assert kept in once
+    for leak in ("cliTok1", "cliTok2", "cliTok3", "Secret~Auth99"):
+        assert leak not in once
+
+    handler = http_security_header_auditor._SafeRedirectHandler(allow_internal=False)
+    orig_req = urllib.request.Request(
+        "https://example.com/start",
+        headers={"Authorization": "Bearer secretTok", "Cookie": "sid=abc", "Accept": "text/html"},
+    )
+    redir_req = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://cdn.example.org/next")
+    assert redir_req is not None
+    assert "Authorization" not in redir_req.headers
+    assert "Cookie" not in redir_req.headers
+    assert redir_req.headers.get("Accept") == "text/html"
+
+    with monkeypatch.context() as mp:
+        called = {"socket": False}
+        mp.setattr(port_vulnerability_scanner.socket, "socket", lambda *a, **k: called.__setitem__("socket", True))
+        imds_direct = port_vulnerability_scanner.scan_single_port("169.254.169.254", 80)
+        assert imds_direct["open"] is False
+        assert "Blocked" in (imds_direct.get("error") or "")
+        assert called["socket"] is False
+
+    scalar_sub = subdomain_dns_enum.execute_subdomain_dns_enum(domain="example.com", wordlist="www", check_wildcard=False)  # type: ignore[arg-type]
+    assert scalar_sub["status"] == "error"
+    with monkeypatch.context() as mp:
+        seen_hosts = []
+        def _fake_resolve(fqdn):
+            seen_hosts.append(fqdn)
+            return "93.184.216.34"
+        mp.setattr(subdomain_dns_enum.socket, "gethostbyname", _fake_resolve)
+        sub_res = subdomain_dns_enum.execute_subdomain_dns_enum(domain="example.com", wordlist=["www", "WWW", "api"], check_wildcard=False)
+        assert sub_res["discovered_count"] == 2
+        assert seen_hosts == ["www.example.com", "api.example.com"]
+        assert sub_res["discovered_subdomains"][0]["ip"] == "[REDACTED-IP]"
+
+    ngx_res = cve_service_correlator.execute_cve_service_correlator(banner="nginx 1.18.0 (Ubuntu)")
+    assert ngx_res["matched_service"] == "Nginx"
+    assert ngx_res["extracted_version"] == "1.18.0"
+    assert any(v["cve"] == "CVE-2021-23017" for v in ngx_res["vulnerabilities"])
+
+
+def test_cycle_461_hyphen_bearer_rfc5782_dnsbl_policy_and_tls_zone_sni(monkeypatch) -> None:
+    """Verify hyphenated prose & non-secret KV guards, RFC 5782 multi-record DNSBL policy filtering, and IPv6 %zone stripping in TLS SNI."""
+    import socket
+    import ssl
+    from recon_osint.tools import (
+        _privacy,
+        ip_reputation_aggregator as rep_mod,
+        tls_cert_transparency_auditor as tls_mod,
+    )
+
+    sample = (
+        "notes: non-bearer check-up, basic check-up complete, token pre-flight passed, "
+        "apikey rotation schedule, api-key read-only mode, non-secret=keepme, non-token=safe | "
+        "real node[foo-Bearer tokNode88] Basic Secret-Auth99 Api-Key ab_cd12 secret=topSecret12"
+    )
+    once = _privacy.redact_ips_in_text(sample)
+    assert once == _privacy.redact_ips_in_text(once)
+    for kept in (
+        "non-bearer check-up",
+        "basic check-up complete",
+        "token pre-flight passed",
+        "apikey rotation schedule",
+        "api-key read-only mode",
+        "non-secret=keepme",
+        "non-token=safe",
+    ):
+        assert kept in once
+    for secret in ("tokNode88", "Secret-Auth99", "ab_cd12", "topSecret12"):
+        assert secret not in once
+
+    assert rep_mod._is_valid_dnsbl_listing("127.0.1.5") is True
+    assert rep_mod._is_valid_dnsbl_listing("127.0.0.1") is False
+    assert rep_mod._is_valid_dnsbl_listing("127.255.255.254") is False
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _h, _p, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.255.255.254", 0))],
+        )
+        policy_hit = rep_mod.query_single_dnsbl("34.216.184.93", "zen.spamhaus.org", timeout=0.5)
+        assert policy_hit["listed"] is False
+        assert policy_hit.get("policy_blocked") is True
+
+        mp.setattr(
+            socket,
+            "getaddrinfo",
+            lambda _h, _p, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.255.255.252", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.1.5", 0)),
+            ],
+        )
+        multi_hit = rep_mod.query_single_dnsbl("34.216.184.93", "zen.spamhaus.org", timeout=0.5)
+        assert multi_hit["listed"] is True
+        assert multi_hit["return_code"] == "127.0.1.5"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(socket, "gethostbyname", lambda _q: "127.0.0.1")
+        lo_hit = rep_mod.query_single_dnsbl("34.216.184.93", "bl.spamcop.net", timeout=0.5)
+        assert lo_hit["listed"] is False
+
+    captured_conn: list[tuple[str, int]] = []
+    captured_sni: list[str] = []
+
+    class _DummySock:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    class _DummySSLSock:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def getpeercert(self): return {"subjectAltName": [("DNS", "dns.google")], "issuer": ((("commonName", "Test CA"),),), "notBefore": "", "notAfter": ""}
+        def cipher(self): return ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256)
+        def version(self): return "TLSv1.3"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            tls_mod.socket,
+            "create_connection",
+            lambda addr, timeout=3.0: captured_conn.append(addr) or _DummySock(),
+        )
+        mp.setattr(
+            ssl.SSLContext,
+            "wrap_socket",
+            lambda self, sock, server_hostname=None: captured_sni.append(server_hostname) or _DummySSLSock(),
+        )
+        tls_res = tls_mod.execute_tls_cert_transparency_auditor(hostname="[2001:4860:4860::8888%eth0]", port=443)
+        assert tls_res["status"] == "success"
+        assert tls_res["live_tls_captured"] is True
+        assert captured_conn == [("2001:4860:4860::8888%eth0", 443)]
+        assert captured_sni == ["2001:4860:4860::8888"]
+
+
+def test_cycle_481_hyphen_kv_compound_cors_null_and_tls_proxy_signatures() -> None:
+    """Verify non-secret=keepme preservation, hyphen-compound secret redaction, CORS null penalties, and expanded TLS proxy signatures."""
+    from recon_osint.tools._privacy import redact_ips_in_text
+    from recon_osint.tools import http_security_header_auditor as hdr_aud
+    from recon_osint.tools import tls_cert_transparency_auditor as tls_aud
+
+    sample = (
+        "non-secret=keepme non-token=safe non-password=keep non-auth=keep "
+        "basic check-up complete token pre-flight passed api-key read-only mode "
+        "node[foo-Bearer tokNode88] Basic Secret-Auth99 Api-Key ab_cd12 "
+        "app-token=\"HyphenTok88\" helper-203.0.113.77-token=secretVal99.cmd secret=RealPass12"
+    )
+    cleaned = redact_ips_in_text(sample)
+    assert redact_ips_in_text(cleaned) == cleaned
+    for kept in (
+        "non-secret=keepme",
+        "non-token=safe",
+        "non-password=keep",
+        "non-auth=keep",
+        "basic check-up complete",
+        "token pre-flight passed",
+        "api-key read-only mode",
+    ):
+        assert kept in cleaned
+    for leak in ("tokNode88", "Secret-Auth99", "ab_cd12", "HyphenTok88", "secretVal99", "RealPass12", "203.0.113.77"):
+        assert leak not in cleaned
+    assert "node[foo-Bearer [REDACTED]]" in cleaned
+    assert 'app-token="[REDACTED]"' in cleaned
+    assert "helper-[REDACTED-IP]-token=[REDACTED]" in cleaned
+    assert "secret=[REDACTED]" in cleaned
+
+    cors_cred = hdr_aud.audit_headers_dictionary({
+        "Strict-Transport-Security": "max-age=31536000",
+        "Content-Security-Policy": "default-src 'self'",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=()",
+        "Access-Control-Allow-Origin": "null",
+        "Access-Control-Allow-Credentials": "true",
+    })
+    assert cors_cred["score"] == 85
+    assert any("Untrusted 'null' Access-Control-Allow-Origin" in w["issue"] for w in cors_cred["weaknesses"])
+
+    cors_low = hdr_aud.audit_headers_dictionary({
+        "Strict-Transport-Security": "max-age=31536000",
+        "Content-Security-Policy": "default-src 'self'",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=()",
+        "Access-Control-Allow-Origin": "NULL",
+    })
+    assert cors_low["score"] == 92
+    assert any("Permissive 'null' Access-Control-Allow-Origin" in w["issue"] for w in cors_low["weaknesses"])
+
+    assert tls_aud.detect_tls_interception({"organizationName": "Sophos UTM Web Proxy"}) == "Sophos SSL Inspection"
+    assert tls_aud.detect_tls_interception({"commonName": "mitmproxy"}) == "mitmproxy SSL Inspection"
+    assert tls_aud.detect_tls_interception({"organizationName": "PortSwigger Burp Suite"}) == "PortSwigger Burp CA"
+
+
+def test_cycle_503_query_amp_weak_cipher_csp_xfo_and_email_version_filter() -> None:
+    """Verify & delimiter in _privacy, boundary-safe weak TLS ciphers, CSP/XFO directive checks, and package-version email filtering."""
+    from recon_osint.tools._privacy import redact_ips_in_text
+    from recon_osint.tools.email_osint_harvester import extract_emails_from_text
+    from recon_osint.tools.http_security_header_auditor import audit_headers_dictionary
+    from recon_osint.tools.tls_cert_transparency_auditor import _WEAK_TLS_CIPHER_RE
+
+    # 1. URL query parameter preservation on token/auth redaction
+    raw = "https://recon.example.org/cb?auth=SecToken99&keep=1"
+    cleaned = redact_ips_in_text(raw)
+    assert redact_ips_in_text(cleaned) == cleaned
+    assert "SecToken99" not in cleaned
+    assert "auth=[REDACTED]&keep=1" in cleaned
+
+    # 2. Boundary-aware weak TLS ciphers
+    for weak in ("EXP-RC4-MD5", "ADH-AES256-SHA", "AECDH-AES128-SHA", "DES-CBC3-SHA", "RC2-CBC-MD5"):
+        assert _WEAK_TLS_CIPHER_RE.search(weak) is not None
+    for strong in ("TLS_AES_256_GCM_SHA384", "ECDHE-RSA-AES256-GCM-SHA384"):
+        assert _WEAK_TLS_CIPHER_RE.search(strong) is None
+
+    # 3. CSP data:/http: script-src & weak X-Frame-Options directives
+    res = audit_headers_dictionary({
+        "Strict-Transport-Security": "max-age=31536000",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self' data: http:",
+        "X-Frame-Options": "ALLOW-FROM https://evil.example",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Permissions-Policy": "camera=()",
+    })
+    issues = " | ".join(w["issue"] for w in res["weaknesses"])
+    assert "http:" in issues and "data:" in issues
+    assert "DENY or SAMEORIGIN" in issues
+    assert res["score"] == 87
+
+    # 4. Email harvester rejects package versions & font/css/js assets while extracting real mailboxes
+    emails = extract_emails_from_text(
+        "Bundles: react@18.2.0 lodash@4.17.21 font@main.woff2 bundle@app.css sec@example.org admin@mail.example.org"
+    )
+    assert emails == ["admin@mail.example.org", "sec@example.org"]
+
+
+def test_http_header_auditor_offline_reports_unknown_not_grade_f(monkeypatch):
+    """A failed fetch must not be scored as a real 0/100 grade F audit of the target."""
+    import urllib.request
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("network unreachable")),
+    )
+    res = execute_http_security_header_auditor(url="https://unreachable.invalid")
+    assert res["status"] == "error"
+    assert res["live_headers_captured"] is False
+    assert res["headers_assessed"] is False
+    assert res["score"] is None
+    assert res["grade"] == "UNKNOWN"
+    assert res["missing_headers"] == []
+    assert res["present_headers"] == []
+    assert res["weaknesses"] == []
+    assert len(res["unassessed_headers"]) == 6
+
+
+def test_http_header_auditor_blocked_target_is_unassessed():
+    """SSRF-blocked targets are not scored either: nothing was measured."""
+    res = execute_http_security_header_auditor(url="http://127.0.0.1:8080/health")
+    assert res["status"] == "blocked"
+    assert res["headers_assessed"] is False
+    assert res["score"] is None
+    assert res["grade"] == "UNKNOWN"
+
+
+def test_header_auditor_cli_exits_nonzero_when_unassessed(monkeypatch, capsys):
+    import urllib.request
+
+    from recon_osint.tools.http_security_header_auditor import main as header_main
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("network unreachable")),
+    )
+    assert header_main(["--url", "https://unreachable.invalid"]) == 2
+    err = capsys.readouterr().err
+    assert "FAILED" in err
+    assert "No score or grade issued" in err
+
+
+def test_fingerprinter_requires_input_and_reports_fetch_failure(monkeypatch, capsys):
+    import urllib.request
+
+    from recon_osint.tools.web_tech_stack_fingerprinter import main as fp_main
+
+    empty = execute_web_tech_stack_fingerprinter()
+    assert empty["status"] == "error"
+    assert empty["technologies"] == []
+    assert empty["technologies_found_count"] == 0
+    assert "No input supplied" in empty["error"]
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("network unreachable")),
+    )
+    failed = execute_web_tech_stack_fingerprinter(url="https://unreachable.invalid")
+    assert failed["status"] == "error"
+    assert failed["live_fetch"] is False
+    assert failed["headers_captured"] is False
+    assert failed["technologies"] == []
+
+    assert fp_main(["--url", "https://unreachable.invalid"]) == 2
+    err = capsys.readouterr().err
+    assert "FAILED" in err
+    assert "nothing was measured" in err
+
+
+
+
+
+
+
+
